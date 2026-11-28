@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Builds against OpenPluginSDK 247999b: on macOS the editor's hover highlight clears when the pointer leaves the
+  window. The Audio Unit sidechain change in that SDK does not apply (the plug-in has no sidechain).
+
 ## 1.0.1 - 2026-11-28
 
 - Builds against OpenPluginSDK 1777483, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
