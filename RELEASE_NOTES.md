@@ -16,7 +16,12 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
   unchanged.
 - **Audio thread:** no file is written from the audio thread any more, and output samples smaller than 1e-30 are set
   to zero, so hosts that do not flush denormals never receive one.
-- Built on OpenPluginSDK `1777483`.
+- **Editor hover (macOS):** the hover highlight clears when the pointer leaves the editor window.
+- Built on OpenPluginSDK `247999b`.
+
+**Republished 2026-11-29.** These files replace the 1.0.1 files first published on 2026-11-28 (built on OpenPluginSDK
+`1777483`). The only difference is the editor hover fix above. If you installed 1.0.1 before, install it again to
+get it.
 
 ## Formats and requirements
 
@@ -37,6 +42,10 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
 
 ## Checks it passed
 
+The automated tests, the format validators and the editor screenshots below were run on this build. The host checks
+(REAPER, OpenGrid9, Pro Tools, the comparison against 1.0.0 Beta and delay compensation) were run on the first 1.0.1
+build and were not repeated on this one; the audio code is the same.
+
 - **Automated tests:** the workspace tests and the full OpenPluginSDK test list (realtime lint, clippy, conformance
   kit, soak over 24 seeds, strict fuzz, benchmark against the baseline) on macOS; the workspace tests on Windows x64
   and Linux x86_64.
@@ -56,6 +65,8 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
 
 ## Known limits
 
+- The host checks were not repeated on the republished build (see above), and the hover fix was not looked at in a
+  host window.
 - Sample rates below 8 kHz are refused: the algorithms' time constants are designed for 8 kHz and up.
 - Pro Tools: this version was checked by offline bounce only. The editor, typing, real-time bounce and save by this
   version were checked on 1.0.0 Beta, not again. Delay compensation after an Oversampling change is untested there.

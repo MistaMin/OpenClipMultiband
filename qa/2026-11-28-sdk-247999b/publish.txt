@@ -1,0 +1,14 @@
+OpenClip Multiband 1.0.1, republished 2026-11-29 on OpenPluginSDK 247999b (replaces the files of 2026-11-28)
+
+Source: b7f675d plus the release-documents commit (documents and QA evidence only).
+macOS: built on the owner's Mac (scripts/build.sh, universal, macOS 11.0).
+Windows x64 and Linux x86_64: GitHub Actions run 46197633820 on b7f675d, both jobs success (build, tests, package).
+
+bb88841217f50418ec78e61c102dc9ecfd36551b700ebe6b54619f05cae925d4  OpenClipMultiband-1.0.1-macos.pkg  (7391413 bytes, notarized, stapled)
+967624e32211c2e0530d87bb6a8e0eb66c57f17a2824c67edbb2cbce69eea1b1  OpenClipMultiband-1.0.1-windows-x64-setup.exe  (2850455 bytes)
+6d491830f656b57b8b34fee016354a1d2165d490f572693daf987c584ad5321f  OpenClipMultiband-1.0.1-linux-x86_64.tar.gz  (5702910 bytes)
+
+Replaced files (2026-11-28, OpenPluginSDK 1777483):
+931d1b4324cc90a683c84d88b7372455489dda2ed61e792a6126428401d8359f  OpenClipMultiband-1.0.1-macos.pkg
+36ecb5ad633234f794ea6d5113ed6aa82e7f6e5d115e788ad1fc558fc6896f77  OpenClipMultiband-1.0.1-windows-x64-setup.exe
+d75d97e5d53917e3f7875a9bf9f2a7c40fd40827901438ac456487fa226079c9  OpenClipMultiband-1.0.1-linux-x86_64.tar.gz

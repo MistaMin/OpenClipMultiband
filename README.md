@@ -22,6 +22,7 @@ unchanged.
 - The maximum latency given to hosts is the real worst case, so the AU and AAX bypass delay is long enough at every
   sample rate; rates below 8 kHz are refused.
 - Curve points 1, 3, 5 and 7 default to whole percents in every format.
+- On macOS the editor's hover highlight clears when the pointer leaves the window (files republished 2026-11-29).
 
 ## Download
 
@@ -40,7 +41,7 @@ the AAX bundle is digitally signed with PACE Eden for Pro Tools. The Windows ins
 SmartScreen may ask before it runs.
 
 **Limits of this release:** Windows and Linux binaries are built by GitHub Actions and passed the automated tests only,
-not a DAW host; in Pro Tools the AAX of this version was checked by offline bounce only (the editor pass was made on 1.0.0 Beta); sample
+not a DAW host; in Pro Tools the AAX of this version was checked by offline bounce only (the editor pass was made on 1.0.0 Beta); the host checks were made on the first 1.0.1 build and not repeated on the republished one; sample
 rates below 8 kHz are refused; no standalone app; Logic Pro has not been tested.
 
 ## User guide
