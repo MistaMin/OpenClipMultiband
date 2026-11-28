@@ -1,11 +1,15 @@
 # Changelog
 
-## 1.0.1 - 2026-11-29
+## 1.0.2 - 2026-11-29
 
-- The files of 1.0.1 first published on 2026-11-28 (OpenPluginSDK 1777483) were replaced on 2026-11-29 by this build
-  on OpenPluginSDK 247999b. The one difference: on macOS the editor's hover highlight clears when the pointer leaves
-  the window.
-- Builds against OpenPluginSDK 247999b, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
+- On macOS the editor's hover highlight clears when the pointer leaves the window.
+- Builds against OpenPluginSDK 247999b. Sound, parameters and state are the same as in 1.0.1.
+
+## 1.0.1 - 2026-11-28
+
+- The 1.0.1 downloads were first built on OpenPluginSDK 1777483. On 2026-11-29 they were replaced by the 247999b
+  build under the same number; 1.0.2 is that build with its own version number.
+- Builds against OpenPluginSDK 1777483, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
   checkout is no longer needed. The DRI code is the same as in 1.0.0 Beta, so sound and editor are unchanged.
 - Curve points 1, 3, 5 and 7 default to whole percents (13, 38, 63, 88 %), on the parameter's 1 % steps. Before, an
   Audio Unit reported 12.5, 37.5, 62.5 and 87.5 % until a session was saved and reopened. The sound is unchanged:

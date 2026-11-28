@@ -1,0 +1,9 @@
+OpenClip Multiband 1.0.2, release files (2026-11-29), OpenPluginSDK 247999b
+
+Source: 817d6b1 plus the release-documents commit (documents and QA evidence only).
+macOS: built on the owner's Mac (scripts/build.sh, universal, macOS 11.0).
+Windows x64 and Linux x86_64: GitHub Actions run 46201786372 on 817d6b1, both jobs success (build, tests, package).
+
+019158280947d3b62e55e9941a2e3e0f31aab705bc623b5351dfa9d51b4096d8  OpenClipMultiband-1.0.2-macos.pkg  (7391483 bytes, notarized, stapled)
+3d243ac95e87a01c864c03c89d58e4483007618f64d7c4106f40ac3ffb739f6d  OpenClipMultiband-1.0.2-windows-x64-setup.exe  (2850938 bytes)
+ebd1a352730dbf3b10bb793a6831001241b13fb1df1e73db57092d7ccb5b3498  OpenClipMultiband-1.0.2-linux-x86_64.tar.gz  (5703078 bytes)

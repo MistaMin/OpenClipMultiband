@@ -10,7 +10,7 @@ By OpenGrid.
 |---|---|---|---|
 | ![Drawn curve](docs/images/4band-drawn-dark.png) | ![Bands open](docs/images/4band-open-dark.png) | ![6 bands](docs/images/6band-open-graphite.png) | ![Light](docs/images/3band-light.png) |
 
-## Version 1.0.1
+## Version 1.0.2
 
 A maintenance release: the sound, the controls and the editor are the same as in 1.0.0 Beta, and sessions reopen
 unchanged.
@@ -22,18 +22,18 @@ unchanged.
 - The maximum latency given to hosts is the real worst case, so the AU and AAX bypass delay is long enough at every
   sample rate; rates below 8 kHz are refused.
 - Curve points 1, 3, 5 and 7 default to whole percents in every format.
-- On macOS the editor's hover highlight clears when the pointer leaves the window (files republished 2026-11-29).
+- New in 1.0.2: on macOS the editor's hover highlight clears when the pointer leaves the window.
 
 ## Download
 
-From the [1.0.1 release](https://github.com/MistaMin/OpenClipMultiband/releases/tag/v1.0.1):
+From the [1.0.2 release](https://github.com/MistaMin/OpenClipMultiband/releases/tag/v1.0.2):
 
 | Download | System | Formats |
 |---|---|---|
-| [`OpenClipMultiband-1.0.1-macos.pkg`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.1/OpenClipMultiband-1.0.1-macos.pkg) | macOS 11 or later, Apple silicon and Intel (universal) | VST3, Audio Unit, CLAP, LV2, AAX |
-| [`OpenClipMultiband-1.0.1-windows-x64-setup.exe`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.1/OpenClipMultiband-1.0.1-windows-x64-setup.exe) | Windows 10 or later, x64 | VST3, CLAP, LV2 |
-| [`OpenClipMultiband-1.0.1-linux-x86_64.tar.gz`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.1/OpenClipMultiband-1.0.1-linux-x86_64.tar.gz) | Linux x86_64 (glibc 2.35+) | VST3, CLAP, LV2 |
-| [`OpenClipMultiband-User-Manual.pdf`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.1/OpenClipMultiband-User-Manual.pdf) | All systems | User manual and parameter reference |
+| [`OpenClipMultiband-1.0.2-macos.pkg`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.2/OpenClipMultiband-1.0.2-macos.pkg) | macOS 11 or later, Apple silicon and Intel (universal) | VST3, Audio Unit, CLAP, LV2, AAX |
+| [`OpenClipMultiband-1.0.2-windows-x64-setup.exe`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.2/OpenClipMultiband-1.0.2-windows-x64-setup.exe) | Windows 10 or later, x64 | VST3, CLAP, LV2 |
+| [`OpenClipMultiband-1.0.2-linux-x86_64.tar.gz`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.2/OpenClipMultiband-1.0.2-linux-x86_64.tar.gz) | Linux x86_64 (glibc 2.35+) | VST3, CLAP, LV2 |
+| [`OpenClipMultiband-User-Manual.pdf`](https://github.com/MistaMin/OpenClipMultiband/releases/download/v1.0.2/OpenClipMultiband-User-Manual.pdf) | All systems | User manual and parameter reference |
 
 The macOS installer lets you choose any combination of VST3, Audio Unit, CLAP, LV2 and AAX, and installs the manual and
 licences into `/Library/Application Support/OpenClipMultiband`. It is signed with Developer ID and notarized by Apple;
@@ -41,7 +41,7 @@ the AAX bundle is digitally signed with PACE Eden for Pro Tools. The Windows ins
 SmartScreen may ask before it runs.
 
 **Limits of this release:** Windows and Linux binaries are built by GitHub Actions and passed the automated tests only,
-not a DAW host; in Pro Tools the AAX of this version was checked by offline bounce only (the editor pass was made on 1.0.0 Beta); the host checks were made on the first 1.0.1 build and not repeated on the republished one; sample
+not a DAW host; the AAX of this version passed Avid's validator but was not run in Pro Tools (1.0.1 was, by offline bounce; the editor pass was made on 1.0.0 Beta); the host suites and the Pro Tools check were made on 1.0.1 and not repeated on 1.0.2 (the comparison with 1.0.0 Beta in REAPER was); sample
 rates below 8 kHz are refused; no standalone app; Logic Pro has not been tested.
 
 ## User guide
