@@ -1,0 +1,1350 @@
+{
+ "saved": [
+  {
+   "step": 0.02083333333,
+   "value": 0.6999999881,
+   "index": 0,
+   "text": "10",
+   "ident": "0:0",
+   "name": "Input Gain"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 1,
+   "text": "0",
+   "ident": "1:1",
+   "name": "Output Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 2,
+   "text": "Off",
+   "ident": "2:2",
+   "name": "Zero Latency"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 3,
+   "text": "Off",
+   "ident": "3:3",
+   "name": "Auto Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 4,
+   "text": "Off",
+   "ident": "4:4",
+   "name": "Delta"
+  },
+  {
+   "step": 0.2,
+   "value": 1,
+   "index": 5,
+   "text": "6",
+   "ident": "5:5",
+   "name": "Bands"
+  },
+  {
+   "step": 0.5,
+   "value": 0.5,
+   "index": 6,
+   "text": "24 dB",
+   "ident": "6:6",
+   "name": "Crossover Slope"
+  },
+  {
+   "step": 0,
+   "value": 0.259383738,
+   "index": 7,
+   "text": "120",
+   "ident": "7:7",
+   "name": "Crossover 1"
+  },
+  {
+   "step": 0,
+   "value": 0.5246770978,
+   "index": 8,
+   "text": "750",
+   "ident": "8:8",
+   "name": "Crossover 2"
+  },
+  {
+   "step": 0,
+   "value": 0.7253637314,
+   "index": 9,
+   "text": "3.00 k",
+   "ident": "9:9",
+   "name": "Crossover 3"
+  },
+  {
+   "step": 0,
+   "value": 0.8673533201,
+   "index": 10,
+   "text": "8.00 k",
+   "ident": "10:10",
+   "name": "Crossover 4"
+  },
+  {
+   "step": 0,
+   "value": 0.9483659863,
+   "index": 11,
+   "text": "14.0 k",
+   "ident": "11:11",
+   "name": "Crossover 5"
+  },
+  {
+   "step": 0.2,
+   "value": 0.6000000238,
+   "index": 12,
+   "text": "Ember",
+   "ident": "12:12",
+   "name": "Algorithm"
+  },
+  {
+   "step": 0.01,
+   "value": 0.3000000119,
+   "index": 13,
+   "text": "30",
+   "ident": "13:13",
+   "name": "Shape"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 14,
+   "text": "50",
+   "ident": "14:14",
+   "name": "Character"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 15,
+   "text": "50",
+   "ident": "15:15",
+   "name": "Single/Multi Blend"
+  },
+  {
+   "step": 0.01,
+   "value": 0.8999999762,
+   "index": 16,
+   "text": "90",
+   "ident": "16:16",
+   "name": "Dry/Wet Mix"
+  },
+  {
+   "step": 0.04166666667,
+   "value": 0.6000000238,
+   "index": 17,
+   "text": "14",
+   "ident": "17:17",
+   "name": "Single Drive"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 1,
+   "index": 18,
+   "text": "0.0",
+   "ident": "18:18",
+   "name": "Single Ceiling"
+  },
+  {
+   "step": 1,
+   "value": 1,
+   "index": 19,
+   "text": "On",
+   "ident": "19:19",
+   "name": "Output Ceiling On"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 0.9583333135,
+   "index": 20,
+   "text": "-1.0",
+   "ident": "20:20",
+   "name": "Output Ceiling"
+  },
+  {
+   "step": 0.5,
+   "value": 0.5,
+   "index": 21,
+   "text": "Adaptive ADAA",
+   "ident": "21:21",
+   "name": "Anti-Alias"
+  },
+  {
+   "step": 0.2,
+   "value": 0.6000000238,
+   "index": 22,
+   "text": "16x",
+   "ident": "22:22",
+   "name": "Oversampling"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 23,
+   "text": "Off",
+   "ident": "23:23",
+   "name": "Bands Open"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 24,
+   "text": "Off",
+   "ident": "24:24",
+   "name": "Drawn Curve"
+  },
+  {
+   "step": 0.01,
+   "value": 0.1299999952,
+   "index": 25,
+   "text": "13",
+   "ident": "25:25",
+   "name": "Curve Point 1"
+  },
+  {
+   "step": 0.01,
+   "value": 0.25,
+   "index": 26,
+   "text": "25",
+   "ident": "26:26",
+   "name": "Curve Point 2"
+  },
+  {
+   "step": 0.01,
+   "value": 0.3799999952,
+   "index": 27,
+   "text": "38",
+   "ident": "27:27",
+   "name": "Curve Point 3"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 28,
+   "text": "50",
+   "ident": "28:28",
+   "name": "Curve Point 4"
+  },
+  {
+   "step": 0.01,
+   "value": 0.6299999952,
+   "index": 29,
+   "text": "63",
+   "ident": "29:29",
+   "name": "Curve Point 5"
+  },
+  {
+   "step": 0.01,
+   "value": 0.75,
+   "index": 30,
+   "text": "75",
+   "ident": "30:30",
+   "name": "Curve Point 6"
+  },
+  {
+   "step": 0.01,
+   "value": 0.8799999952,
+   "index": 31,
+   "text": "88",
+   "ident": "31:31",
+   "name": "Curve Point 7"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 32,
+   "text": "100",
+   "ident": "32:32",
+   "name": "Curve Point 8"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 33,
+   "text": "100",
+   "ident": "33:33",
+   "name": "Curve Point 9"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 34,
+   "text": "100",
+   "ident": "34:34",
+   "name": "Curve Point 10"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 35,
+   "text": "100",
+   "ident": "35:35",
+   "name": "Curve Point 11"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 36,
+   "text": "100",
+   "ident": "36:36",
+   "name": "Curve Point 12"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 37,
+   "text": "100",
+   "ident": "37:37",
+   "name": "Curve Point 13"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 38,
+   "text": "100",
+   "ident": "38:38",
+   "name": "Curve Point 14"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 39,
+   "text": "100",
+   "ident": "39:39",
+   "name": "Curve Point 15"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 40,
+   "text": "100",
+   "ident": "40:40",
+   "name": "Curve Point 16"
+  },
+  {
+   "step": 0.04166666667,
+   "value": 0.6000000238,
+   "index": 41,
+   "text": "14",
+   "ident": "41:41",
+   "name": "All Bands Drive"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 1,
+   "index": 42,
+   "text": "0.0",
+   "ident": "42:42",
+   "name": "All Bands Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 43,
+   "text": "0",
+   "ident": "43:43",
+   "name": "All Bands Gain"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 44,
+   "text": "0",
+   "ident": "44:44",
+   "name": "Band 1 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 45,
+   "text": "0.0",
+   "ident": "45:45",
+   "name": "Band 1 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 46,
+   "text": "0",
+   "ident": "46:46",
+   "name": "Band 1 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 47,
+   "text": "Off",
+   "ident": "47:47",
+   "name": "Band 1 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 48,
+   "text": "Off",
+   "ident": "48:48",
+   "name": "Band 1 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 49,
+   "text": "Off",
+   "ident": "49:49",
+   "name": "Band 1 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 50,
+   "text": "0",
+   "ident": "50:50",
+   "name": "Band 2 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 51,
+   "text": "0.0",
+   "ident": "51:51",
+   "name": "Band 2 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 52,
+   "text": "0",
+   "ident": "52:52",
+   "name": "Band 2 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 53,
+   "text": "Off",
+   "ident": "53:53",
+   "name": "Band 2 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 54,
+   "text": "Off",
+   "ident": "54:54",
+   "name": "Band 2 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 55,
+   "text": "Off",
+   "ident": "55:55",
+   "name": "Band 2 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 56,
+   "text": "0",
+   "ident": "56:56",
+   "name": "Band 3 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 57,
+   "text": "0.0",
+   "ident": "57:57",
+   "name": "Band 3 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 58,
+   "text": "0",
+   "ident": "58:58",
+   "name": "Band 3 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 59,
+   "text": "Off",
+   "ident": "59:59",
+   "name": "Band 3 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 60,
+   "text": "Off",
+   "ident": "60:60",
+   "name": "Band 3 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 61,
+   "text": "Off",
+   "ident": "61:61",
+   "name": "Band 3 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 62,
+   "text": "0",
+   "ident": "62:62",
+   "name": "Band 4 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 63,
+   "text": "0.0",
+   "ident": "63:63",
+   "name": "Band 4 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 64,
+   "text": "0",
+   "ident": "64:64",
+   "name": "Band 4 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 65,
+   "text": "Off",
+   "ident": "65:65",
+   "name": "Band 4 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 66,
+   "text": "Off",
+   "ident": "66:66",
+   "name": "Band 4 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 67,
+   "text": "Off",
+   "ident": "67:67",
+   "name": "Band 4 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 68,
+   "text": "0",
+   "ident": "68:68",
+   "name": "Band 5 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 69,
+   "text": "0.0",
+   "ident": "69:69",
+   "name": "Band 5 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 70,
+   "text": "0",
+   "ident": "70:70",
+   "name": "Band 5 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 71,
+   "text": "Off",
+   "ident": "71:71",
+   "name": "Band 5 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 72,
+   "text": "Off",
+   "ident": "72:72",
+   "name": "Band 5 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 73,
+   "text": "Off",
+   "ident": "73:73",
+   "name": "Band 5 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 74,
+   "text": "0",
+   "ident": "74:74",
+   "name": "Band 6 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 75,
+   "text": "0.0",
+   "ident": "75:75",
+   "name": "Band 6 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 76,
+   "text": "0",
+   "ident": "76:76",
+   "name": "Band 6 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 77,
+   "text": "Off",
+   "ident": "77:77",
+   "name": "Band 6 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 78,
+   "text": "Off",
+   "ident": "78:78",
+   "name": "Band 6 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 79,
+   "text": "Off",
+   "ident": "79:79",
+   "name": "Band 6 Bypass"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 80,
+   "text": "Off",
+   "ident": "80:1113149523",
+   "name": "Bypass"
+  },
+  {
+   "step": 0,
+   "value": 0,
+   "index": 81,
+   "text": "normal",
+   "ident": "81:bypass",
+   "name": "Bypass"
+  },
+  {
+   "step": 0,
+   "value": 1,
+   "index": 82,
+   "text": "100",
+   "ident": "82:wet",
+   "name": "Wet"
+  },
+  {
+   "step": 0,
+   "value": 0,
+   "index": 83,
+   "text": "normal",
+   "ident": "83:delta",
+   "name": "Delta"
+  }
+ ],
+ "reopened": [
+  {
+   "step": 0.02083333333,
+   "value": 0.6999999881,
+   "index": 0,
+   "text": "10",
+   "ident": "0:0",
+   "name": "Input Gain"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 1,
+   "text": "0",
+   "ident": "1:1",
+   "name": "Output Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 2,
+   "text": "Off",
+   "ident": "2:2",
+   "name": "Zero Latency"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 3,
+   "text": "Off",
+   "ident": "3:3",
+   "name": "Auto Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 4,
+   "text": "Off",
+   "ident": "4:4",
+   "name": "Delta"
+  },
+  {
+   "step": 0.2,
+   "value": 1,
+   "index": 5,
+   "text": "6",
+   "ident": "5:5",
+   "name": "Bands"
+  },
+  {
+   "step": 0.5,
+   "value": 0.5,
+   "index": 6,
+   "text": "24 dB",
+   "ident": "6:6",
+   "name": "Crossover Slope"
+  },
+  {
+   "step": 0,
+   "value": 0.259383738,
+   "index": 7,
+   "text": "120",
+   "ident": "7:7",
+   "name": "Crossover 1"
+  },
+  {
+   "step": 0,
+   "value": 0.5246770978,
+   "index": 8,
+   "text": "750",
+   "ident": "8:8",
+   "name": "Crossover 2"
+  },
+  {
+   "step": 0,
+   "value": 0.7253637314,
+   "index": 9,
+   "text": "3.00 k",
+   "ident": "9:9",
+   "name": "Crossover 3"
+  },
+  {
+   "step": 0,
+   "value": 0.8673533201,
+   "index": 10,
+   "text": "8.00 k",
+   "ident": "10:10",
+   "name": "Crossover 4"
+  },
+  {
+   "step": 0,
+   "value": 0.9483659863,
+   "index": 11,
+   "text": "14.0 k",
+   "ident": "11:11",
+   "name": "Crossover 5"
+  },
+  {
+   "step": 0.2,
+   "value": 0.6000000238,
+   "index": 12,
+   "text": "Ember",
+   "ident": "12:12",
+   "name": "Algorithm"
+  },
+  {
+   "step": 0.01,
+   "value": 0.3000000119,
+   "index": 13,
+   "text": "30",
+   "ident": "13:13",
+   "name": "Shape"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 14,
+   "text": "50",
+   "ident": "14:14",
+   "name": "Character"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 15,
+   "text": "50",
+   "ident": "15:15",
+   "name": "Single/Multi Blend"
+  },
+  {
+   "step": 0.01,
+   "value": 0.8999999762,
+   "index": 16,
+   "text": "90",
+   "ident": "16:16",
+   "name": "Dry/Wet Mix"
+  },
+  {
+   "step": 0.04166666667,
+   "value": 0.6000000238,
+   "index": 17,
+   "text": "14",
+   "ident": "17:17",
+   "name": "Single Drive"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 1,
+   "index": 18,
+   "text": "0.0",
+   "ident": "18:18",
+   "name": "Single Ceiling"
+  },
+  {
+   "step": 1,
+   "value": 1,
+   "index": 19,
+   "text": "On",
+   "ident": "19:19",
+   "name": "Output Ceiling On"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 0.9583333135,
+   "index": 20,
+   "text": "-1.0",
+   "ident": "20:20",
+   "name": "Output Ceiling"
+  },
+  {
+   "step": 0.5,
+   "value": 0.5,
+   "index": 21,
+   "text": "Adaptive ADAA",
+   "ident": "21:21",
+   "name": "Anti-Alias"
+  },
+  {
+   "step": 0.2,
+   "value": 0.6000000238,
+   "index": 22,
+   "text": "16x",
+   "ident": "22:22",
+   "name": "Oversampling"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 23,
+   "text": "Off",
+   "ident": "23:23",
+   "name": "Bands Open"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 24,
+   "text": "Off",
+   "ident": "24:24",
+   "name": "Drawn Curve"
+  },
+  {
+   "step": 0.01,
+   "value": 0.1299999952,
+   "index": 25,
+   "text": "13",
+   "ident": "25:25",
+   "name": "Curve Point 1"
+  },
+  {
+   "step": 0.01,
+   "value": 0.25,
+   "index": 26,
+   "text": "25",
+   "ident": "26:26",
+   "name": "Curve Point 2"
+  },
+  {
+   "step": 0.01,
+   "value": 0.3799999952,
+   "index": 27,
+   "text": "38",
+   "ident": "27:27",
+   "name": "Curve Point 3"
+  },
+  {
+   "step": 0.01,
+   "value": 0.5,
+   "index": 28,
+   "text": "50",
+   "ident": "28:28",
+   "name": "Curve Point 4"
+  },
+  {
+   "step": 0.01,
+   "value": 0.6299999952,
+   "index": 29,
+   "text": "63",
+   "ident": "29:29",
+   "name": "Curve Point 5"
+  },
+  {
+   "step": 0.01,
+   "value": 0.75,
+   "index": 30,
+   "text": "75",
+   "ident": "30:30",
+   "name": "Curve Point 6"
+  },
+  {
+   "step": 0.01,
+   "value": 0.8799999952,
+   "index": 31,
+   "text": "88",
+   "ident": "31:31",
+   "name": "Curve Point 7"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 32,
+   "text": "100",
+   "ident": "32:32",
+   "name": "Curve Point 8"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 33,
+   "text": "100",
+   "ident": "33:33",
+   "name": "Curve Point 9"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 34,
+   "text": "100",
+   "ident": "34:34",
+   "name": "Curve Point 10"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 35,
+   "text": "100",
+   "ident": "35:35",
+   "name": "Curve Point 11"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 36,
+   "text": "100",
+   "ident": "36:36",
+   "name": "Curve Point 12"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 37,
+   "text": "100",
+   "ident": "37:37",
+   "name": "Curve Point 13"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 38,
+   "text": "100",
+   "ident": "38:38",
+   "name": "Curve Point 14"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 39,
+   "text": "100",
+   "ident": "39:39",
+   "name": "Curve Point 15"
+  },
+  {
+   "step": 0.01,
+   "value": 1,
+   "index": 40,
+   "text": "100",
+   "ident": "40:40",
+   "name": "Curve Point 16"
+  },
+  {
+   "step": 0.04166666667,
+   "value": 0.6000000238,
+   "index": 41,
+   "text": "14",
+   "ident": "41:41",
+   "name": "All Bands Drive"
+  },
+  {
+   "step": 0.004166666667,
+   "value": 1,
+   "index": 42,
+   "text": "0.0",
+   "ident": "42:42",
+   "name": "All Bands Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 43,
+   "text": "0",
+   "ident": "43:43",
+   "name": "All Bands Gain"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 44,
+   "text": "0",
+   "ident": "44:44",
+   "name": "Band 1 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 45,
+   "text": "0.0",
+   "ident": "45:45",
+   "name": "Band 1 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 46,
+   "text": "0",
+   "ident": "46:46",
+   "name": "Band 1 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 47,
+   "text": "Off",
+   "ident": "47:47",
+   "name": "Band 1 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 48,
+   "text": "Off",
+   "ident": "48:48",
+   "name": "Band 1 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 49,
+   "text": "Off",
+   "ident": "49:49",
+   "name": "Band 1 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 50,
+   "text": "0",
+   "ident": "50:50",
+   "name": "Band 2 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 51,
+   "text": "0.0",
+   "ident": "51:51",
+   "name": "Band 2 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 52,
+   "text": "0",
+   "ident": "52:52",
+   "name": "Band 2 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 53,
+   "text": "Off",
+   "ident": "53:53",
+   "name": "Band 2 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 54,
+   "text": "Off",
+   "ident": "54:54",
+   "name": "Band 2 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 55,
+   "text": "Off",
+   "ident": "55:55",
+   "name": "Band 2 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 56,
+   "text": "0",
+   "ident": "56:56",
+   "name": "Band 3 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 57,
+   "text": "0.0",
+   "ident": "57:57",
+   "name": "Band 3 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 58,
+   "text": "0",
+   "ident": "58:58",
+   "name": "Band 3 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 59,
+   "text": "Off",
+   "ident": "59:59",
+   "name": "Band 3 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 60,
+   "text": "Off",
+   "ident": "60:60",
+   "name": "Band 3 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 61,
+   "text": "Off",
+   "ident": "61:61",
+   "name": "Band 3 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 62,
+   "text": "0",
+   "ident": "62:62",
+   "name": "Band 4 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 63,
+   "text": "0.0",
+   "ident": "63:63",
+   "name": "Band 4 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 64,
+   "text": "0",
+   "ident": "64:64",
+   "name": "Band 4 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 65,
+   "text": "Off",
+   "ident": "65:65",
+   "name": "Band 4 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 66,
+   "text": "Off",
+   "ident": "66:66",
+   "name": "Band 4 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 67,
+   "text": "Off",
+   "ident": "67:67",
+   "name": "Band 4 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 68,
+   "text": "0",
+   "ident": "68:68",
+   "name": "Band 5 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 69,
+   "text": "0.0",
+   "ident": "69:69",
+   "name": "Band 5 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 70,
+   "text": "0",
+   "ident": "70:70",
+   "name": "Band 5 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 71,
+   "text": "Off",
+   "ident": "71:71",
+   "name": "Band 5 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 72,
+   "text": "Off",
+   "ident": "72:72",
+   "name": "Band 5 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 73,
+   "text": "Off",
+   "ident": "73:73",
+   "name": "Band 5 Bypass"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 74,
+   "text": "0",
+   "ident": "74:74",
+   "name": "Band 6 Drive"
+  },
+  {
+   "step": 0.002083333333,
+   "value": 0.5,
+   "index": 75,
+   "text": "0.0",
+   "ident": "75:75",
+   "name": "Band 6 Ceiling"
+  },
+  {
+   "step": 0.02083333333,
+   "value": 0.5,
+   "index": 76,
+   "text": "0",
+   "ident": "76:76",
+   "name": "Band 6 Gain"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 77,
+   "text": "Off",
+   "ident": "77:77",
+   "name": "Band 6 Solo"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 78,
+   "text": "Off",
+   "ident": "78:78",
+   "name": "Band 6 Mute"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 79,
+   "text": "Off",
+   "ident": "79:79",
+   "name": "Band 6 Bypass"
+  },
+  {
+   "step": 1,
+   "value": 0,
+   "index": 80,
+   "text": "Off",
+   "ident": "80:1113149523",
+   "name": "Bypass"
+  },
+  {
+   "step": 0,
+   "value": 0,
+   "index": 81,
+   "text": "normal",
+   "ident": "81:bypass",
+   "name": "Bypass"
+  },
+  {
+   "step": 0,
+   "value": 1,
+   "index": 82,
+   "text": "100",
+   "ident": "82:wet",
+   "name": "Wet"
+  },
+  {
+   "step": 0,
+   "value": 0,
+   "index": 83,
+   "text": "normal",
+   "ident": "83:delta",
+   "name": "Delta"
+  }
+ ]
+}
