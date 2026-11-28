@@ -48,6 +48,8 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
 - **Against 1.0.0 Beta (REAPER; VST3, CLAP, Audio Unit):** renders at three settings are bit-identical, a 1.0.0 Beta
   project reopens with every value and renders bit-identically, and the six documented editor views are
   pixel-identical.
+- **Pro Tools (Studio 2025.10, macOS, AAX Native):** a session saved by 1.0.0 Beta opens in this version and its
+  offline bounce is bit-identical to the 1.0.0 Beta bounce; the log shows no plug-in error.
 - **Delay compensation (REAPER; VST3, CLAP, Audio Unit):** after every Anti-Alias, Oversampling and Zero Latency
   change the host had the new latency at its first read (126 samples at 1x, 151 at 4x and above, 0 with Zero
   Latency at 48 kHz), and the dry path nulls against the source.
@@ -55,8 +57,8 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
 ## Known limits
 
 - Sample rates below 8 kHz are refused: the algorithms' time constants are designed for 8 kHz and up.
-- Pro Tools: the AAX of this version passed Avid's AAX Validator and is PACE-signed, but it was not run in Pro Tools;
-  the Pro Tools pass was made on 1.0.0 Beta. Delay compensation after an Oversampling change is untested there.
+- Pro Tools: this version was checked by offline bounce only. The editor, typing, real-time bounce and save by this
+  version were checked on 1.0.0 Beta, not again. Delay compensation after an Oversampling change is untested there.
 - Windows and Linux binaries passed the automated tests only, not a Windows or Linux DAW.
 - The Windows installer is not code-signed.
 - No standalone app.

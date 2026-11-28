@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 - 2026-11-27
+## 1.0.1 - 2026-11-28
 
 - Builds against OpenPluginSDK 1777483, which carries GoodLookin DRI in its own tree; the separate GoodLookin DRI
   checkout is no longer needed. The DRI code is the same as in 1.0.0 Beta, so sound and editor are unchanged.

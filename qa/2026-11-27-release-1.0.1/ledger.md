@@ -28,8 +28,8 @@ Autogain and Delta: already in the plugin. Standalone: none (as 1.0.0 Beta).
 | R10 | OpenGrid9 suite, VST3, AU, LV2 | `og9_qa.py suite` | `og9/`: VST3 and AU every check PASS (editor SKIPPED: headless); LV2 repeat render differs (-3.2 dB), the known host exception, sweep SKIPPED | verified (LV2 sweep SKIPPED, known exception) |
 | R11 | Editor unchanged | six screenshots against `docs/images` | `screenshots.txt`: pixel-identical | verified |
 | R12 | Manual and documents match the code | manual text, PDF pages, README, changelog, notes | `docs/USER_MANUAL.md` (tail, rate floor, latency report), PDF rebuilt (7 pages, 1.0.1) | verified |
-| R13 | Windows and Linux builds and tests | GitHub Actions on the release commit | see `publish.txt` | see `publish.txt` |
-| R14 | AAX in Pro Tools | Pro Tools session | not run: Pro Tools was in the owner's use for the whole run; the 1.0.0 Beta pass stands for the unchanged parts | unverified (stated in the release notes) |
+| R13 | Windows and Linux builds and tests | GitHub Actions on the release commit | `publish.txt`: run 46190901484 on `f65177e`, both jobs success | verified |
+| R14 | AAX in Pro Tools | Pro Tools Studio 2025.10 through PTSL, 2026-11-28 | `protools/observations.md` (local): the 1.0.0 Beta session opens in the signed 1.0.1 AAX; offline bounce against the 1.0.0 Beta bounce -300.0 dB (bit-identical); against the bypass bounce -6.8 dB; log clean | verified by offline bounce; editor, typing, real-time bounce, save by 1.0.1 not repeated (stated in the release notes) |
 
 ## Findings
 
@@ -37,7 +37,7 @@ Autogain and Delta: already in the plugin. Standalone: none (as 1.0.0 Beta).
 |---|---|---|
 | H1 | Renders came out as exact silence in 3 of the first 17 REAPER sessions (VST3 twice, AU once from a step on), at load 40 to 110 with other sessions' REAPER instances running. A diagnostic build (never committed) logged, per render, the peak the plug-in received and the peak it returned, and any run of blocks with input but no output: in 76 further sessions with 13 silent ones, every render was either input 0 and output 0, or both non-zero (397 and 793 renders), and no block had input without output (`silent-renders/`). The test REAPER fed the plug-in silence; the plug-in never dropped sound. A project reopened in the same REAPER played again. The checks were re-run one host at a time and pass (R8, R9). This also accounts for the "stuck silent" run of SDK issue #62 and part of F9. | harness; not a plug-in fault |
 | H2 | The shared SDK checkout moved during the release (`d93d926` to `07f97e1`); `scripts/build.sh` stopped the first build, as it should. Pin moved (owner's standing instruction: follow the latest SDK). | resolved |
-| H3 | 2026-11-28: SDK pull request #64 merged (owner), SDK `main` is `1777483`; pin moved to it. The change is in the test kit only (`openplugin-testing`: an output peak over the bound warns and does not fail), so the plug-in binaries' code is the same. Full test list re-run on `1777483`: `full-tier-1777483.txt`. The installer and the host checks above are from the `07f97e1` build; the installer is rebuilt on `1777483` before publishing. | resolved |
+| H3 | 2026-11-28: SDK pull request #64 merged (owner), SDK `main` is `1777483`; pin moved to it. The change is in the test kit only (`openplugin-testing`: an output peak over the bound warns and does not fail), so the plug-in binaries' code is the same. Full test list re-run on `1777483`: `full-tier-1777483.txt`. The five formats were rebuilt on `1777483`: every slice of every binary is byte-identical to the `07f97e1` build (signatures removed, `cmp`), so the notarized installer and the host checks above stand. | resolved |
 
 ## Exceptions
 
@@ -50,7 +50,7 @@ Autogain and Delta: already in the plugin. Standalone: none (as 1.0.0 Beta).
 
 | Item | Why |
 |---|---|
-| Pro Tools pass on 1.0.1 (and delay compensation after an Oversampling change) | Pro Tools in the owner's use |
+| Pro Tools: editor, typing, real-time bounce, save by 1.0.1, delay compensation after an Oversampling change | only the offline bounce of the 1.0.0 Beta session was run |
 | Windows and Linux in a DAW | built and unit-tested by GitHub Actions only |
 | Logic Pro | not installed |
 | Listening | the owner |

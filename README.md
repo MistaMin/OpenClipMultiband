@@ -40,7 +40,7 @@ the AAX bundle is digitally signed with PACE Eden for Pro Tools. The Windows ins
 SmartScreen may ask before it runs.
 
 **Limits of this release:** Windows and Linux binaries are built by GitHub Actions and passed the automated tests only,
-not a DAW host; the AAX of this version passed Avid's validator but was not run in Pro Tools (1.0.0 Beta was); sample
+not a DAW host; in Pro Tools the AAX of this version was checked by offline bounce only (the editor pass was made on 1.0.0 Beta); sample
 rates below 8 kHz are refused; no standalone app; Logic Pro has not been tested.
 
 ## User guide
