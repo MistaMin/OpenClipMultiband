@@ -16,7 +16,7 @@ parameters and the editor are the same as in 1.0.0 Beta: renders are bit-identic
   unchanged.
 - **Audio thread:** no file is written from the audio thread any more, and output samples smaller than 1e-30 are set
   to zero, so hosts that do not flush denormals never receive one.
-- Built on OpenPluginSDK `07f97e1`.
+- Built on OpenPluginSDK `1777483`.
 
 ## Formats and requirements
 
