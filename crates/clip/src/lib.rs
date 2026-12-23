@@ -128,7 +128,147 @@ impl Delay {
         self.pos = (self.pos + 1) % n;
         y
     }
+
+    /// Block version of `push`: processes a block of samples.
+    /// For delays >= block length, reads all delayed samples before writing any new ones
+    /// ("read before write"), which is necessary when the delay is longer than half the
+    /// ring buffer. For shorter delays, falls back to per-sample push to match exactly.
+    pub fn run(&mut self, x: &mut [f32], d: usize) {
+        let n = self.buf.len();
+        if d == 0 || n == 0 {
+            return;
+        }
+        let d = d.min(n - 1);
+        let len = x.len();
+        // Fast path: delay >= block length -> reads don't overlap with writes in this block
+        if d >= len {
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let read_pos = (self.pos + n - d + i) % n;
+                out.push(self.buf[read_pos]);
+            }
+            for i in 0..len {
+                let write_pos = (self.pos + i) % n;
+                self.buf[write_pos] = x[i];
+                x[i] = out[i];
+            }
+            self.pos = (self.pos + len) % n;
+        } else {
+            // Short delay: per-sample to match push exactly (reads overlap with writes)
+            for i in 0..len {
+                x[i] = self.push(x[i], d);
+            }
+        }
+    }
 }
+
+/// Returns true if a further smoother step would not change any bit of `cur`.
+/// The step is `cur += (target - cur) * smooth`; this is true when the
+/// increment is exactly zero in bitwise comparison.
+#[inline]
+pub fn steady(cur: f32, target: f32, smooth: f32) -> bool {
+    let step = (target - cur) * smooth;
+    step == 0.0
+}
+
+/// Block peak detection with 16 lanes. Returns the maximum absolute value.
+/// The lane-wise max matches the per-sample max behavior including NaN:
+/// max(NaN, x) = x, max(x, NaN) = x. Uses +0.0 as initial value to match per-sample.
+#[inline]
+pub fn peak(x: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut lanes = [0.0f32; LANES];
+    for (i, &v) in x.iter().enumerate() {
+        let lane = i % LANES;
+        lanes[lane] = lanes[lane].max(v.abs());
+    }
+    // Reduce lanes - order doesn't matter for max
+    let mut m = 0.0f32;
+    for &v in &lanes {
+        m = m.max(v);
+    }
+    m
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    #[test]
+    fn delay_run_matches_push() {
+        let mut d1 = Delay::default();
+        let mut d2 = Delay::default();
+        d1.alloc(64);
+        d2.alloc(64);
+        let mut x1 = vec![0.0f32; 128];
+        let mut x2 = x1.clone();
+        for (i, v) in x1.iter_mut().enumerate() {
+            *v = (i as f32 * 0.1).sin();
+        }
+        x2.copy_from_slice(&x1);
+        for i in 0..x1.len() {
+            x1[i] = d1.push(x1[i], 32);
+        }
+        d2.run(&mut x2, 32);
+        for (a, b) in x1.iter().zip(&x2) {
+            assert!((a - b).abs() < 1e-6, "push vs run mismatch: {a} vs {b}");
+        }
+        // Test delay longer than half buffer
+        let mut d3 = Delay::default();
+        let mut d4 = Delay::default();
+        d3.alloc(64);
+        d4.alloc(64);
+        let mut y1 = x1.clone();
+        let mut y2 = x1.clone();
+        for i in 0..y1.len() {
+            y1[i] = d3.push(y1[i], 48);
+        }
+        d4.run(&mut y2, 48);
+        for (a, b) in y1.iter().zip(&y2) {
+            assert!((a - b).abs() < 1e-6, "push vs run (long delay) mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn steady_detects_no_change() {
+        // When target == cur, step is zero
+        assert!(steady(1.0, 1.0, 0.5));
+        // When smooth is zero, step is zero
+        assert!(steady(1.0, 2.0, 0.0));
+        // When target != cur and smooth > 0, step is non-zero
+        assert!(!steady(1.0, 2.0, 0.5));
+        // When cur is already at target within float precision
+        assert!(steady(1.0, 1.0 + 1e-10, 0.5));
+    }
+
+    #[test]
+    fn peak_matches_per_sample() {
+        let x: Vec<f32> = (0..100).map(|i| (i as f32 * 0.1).sin()).collect();
+        let mut expected = -0.0f32;
+        for &v in &x {
+            expected = expected.max(v.abs());
+        }
+        let got = peak(&x);
+        assert!((expected - got).abs() < 1e-6, "expected {expected}, got {got}");
+    }
+
+    #[test]
+    fn peak_nan_behavior() {
+        let x = [1.0f32, f32::NAN, -2.0, 3.0];
+        let mut expected = 0.0f32;
+        for &v in &x {
+            expected = expected.max(v.abs());
+        }
+        let got = peak(&x);
+        assert_eq!(expected, got, "NaN behavior mismatch: expected {expected}, got {got}");
+        // All NaN - per-sample returns 0.0 (positive zero) because max(0.0, NaN) = 0.0
+        let x = [f32::NAN, f32::NAN];
+        let got = peak(&x);
+        assert_eq!(got, 0.0, "all NaN should return 0.0");
+        assert!(!got.is_sign_negative(), "should be positive zero");
+    }
+}
+
 
 pub struct Clipper {
     engines: Vec<Box<dyn ClipEngine>>,
@@ -286,10 +426,8 @@ impl Clipper {
         }
         if pad > 0 {
             let [pl, pr] = &mut self.pads[e];
-            for i in 0..l.len() {
-                l[i] = pl.push(l[i], pad);
-                r[i] = pr.push(r[i], pad);
-            }
+            pl.run(l, pad);
+            pr.run(r, pad);
         }
     }
 
@@ -374,12 +512,25 @@ impl Module for Clipper {
             self.apply_quality();
         }
         let mut pin = [0.0f32; 2];
-        for i in 0..n {
-            self.drive += (self.drive_target - self.drive) * self.smooth;
-            left[i] *= self.drive;
-            right[i] *= self.drive;
-            pin[0] = pin[0].max(left[i].abs());
-            pin[1] = pin[1].max(right[i].abs());
+        // Drive smoothing: use steady to run in blocks when the gain is constant
+        if steady(self.drive, self.drive_target, self.smooth) {
+            // Gain is steady: apply constant gain and compute peak in one pass
+            let gain = self.drive;
+            for i in 0..n {
+                left[i] *= gain;
+                right[i] *= gain;
+            }
+            pin[0] = peak(left);
+            pin[1] = peak(right);
+        } else {
+            // Gain is gliding: per-sample smoothing and peak
+            for i in 0..n {
+                self.drive += (self.drive_target - self.drive) * self.smooth;
+                left[i] *= self.drive;
+                right[i] *= self.drive;
+                pin[0] = pin[0].max(left[i].abs());
+                pin[1] = pin[1].max(right[i].abs());
+            }
         }
 
         let want = self.wanted();
@@ -427,11 +578,8 @@ impl Module for Clipper {
             }
         }
 
-        let mut pout = [0.0f32; 2];
-        for i in 0..n {
-            pout[0] = pout[0].max(left[i].abs());
-            pout[1] = pout[1].max(right[i].abs());
-        }
+        // Output peak detection using block peak
+        let pout = [peak(left), peak(right)];
         let db = |v: f32| if v > 1e-9 { 20.0 * v.log10() } else { -200.0 };
         let red = |c: usize| if pin[c] > 1e-6 { (db(pin[c]) - db(pout[c])).max(0.0) } else { 0.0 };
         let (rl, rr) = (red(0), red(1));
