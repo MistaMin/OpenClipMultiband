@@ -923,7 +923,7 @@ impl Editor for ClipEditor {
                 for (c, tap) in self.taps.iter_mut().enumerate() {
                     sh.read_tap(c, tap);
                 }
-                self.tap_head = Some(tap_head);
+                self.tap_head = if sh.ring_heads().1 == tap_head { Some(tap_head) } else { None };
                 self.spec_rest = false;
             }
         }
@@ -1463,6 +1463,7 @@ mod tests {
             assert!(flat_bits(&e.hist_scale, &p_scales), "scales differ at {k}");
             assert_eq!(e.popped, p_popped, "popped differs at {k}");
             assert_eq!(e.auto_gain_db.to_bits(), p_ag.to_bits(), "auto gain differs at {k}");
+            assert!((0..4).all(|c| flat_bits(&e.taps[c], &p_taps[c])), "taps differ at {k}");
             assert!(flat_bits(&e.mb_spec[0].db, &p_spec[0].db) && flat_bits(&e.mb_spec[1].db, &p_spec[1].db), "spectrum differs at {k}");
             assert!(e.meters.iter().flatten().zip(p_meters.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()), "meters differ at {k}");
             assert_eq!(e.damage.pending().is_none(), want_dirty, "damage at {k}: want {want_dirty}");
