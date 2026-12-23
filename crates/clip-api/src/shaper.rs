@@ -832,6 +832,10 @@ mod tests {
                         e.set_custom(None);
                         e.reset();
                     }
+                    10 => e.set_quality(1, 1),
+                    11 => e.set_quality(1, 1),
+                    12 => e.prepare(44_100.0, 512),
+                    14 => e.set(0.6, 0.4, 0.1),
                     _ => {}
                 }
                 e.process(&mut l, &mut r);
