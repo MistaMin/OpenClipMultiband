@@ -83,7 +83,7 @@ struct Svf2 {
     ic2: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SvfCoefs {
     a1: f64,
     a2: f64,
@@ -130,6 +130,27 @@ impl Svf2 {
     }
 }
 
+/// What one split uses at its current `g`: the slope's own coefficient sets only.
+#[derive(Clone, Copy, Default)]
+struct Coefs {
+    /// 12 dB: `g / (1 + g)`.
+    bg: f64,
+    /// 24 dB: `sqrt(2)`; 48 dB: `K8_A`.
+    a: SvfCoefs,
+    /// 48 dB: `K8_B`.
+    b: SvfCoefs,
+}
+
+impl Coefs {
+    fn new(g: f64, slope: Slope) -> Self {
+        match slope {
+            Slope::Db12 => Self { bg: g / (1.0 + g), ..Self::default() },
+            Slope::Db24 => Self { a: SvfCoefs::new(g, SQRT_2), ..Self::default() },
+            Slope::Db48 => Self { a: SvfCoefs::new(g, K8_A), b: SvfCoefs::new(g, K8_B), ..Self::default() },
+        }
+    }
+}
+
 /// One two-way Linkwitz-Riley split (one channel).
 #[derive(Clone, Copy, Default)]
 struct SplitCell {
@@ -145,35 +166,31 @@ impl SplitCell {
     }
 
     #[inline]
-    fn run(&mut self, x: f64, slope: Slope, g: f64) -> (f64, f64) {
+    fn run(&mut self, x: f64, slope: Slope, c: &Coefs) -> (f64, f64) {
         match slope {
             Slope::Db12 => {
-                let bg = g / (1.0 + g);
-                let lo = self.lp1[0].lp(x, bg);
-                let lo = self.lp1[1].lp(lo, bg);
-                let hi = self.hp1[0].hp(x, bg);
-                let hi = -self.hp1[1].hp(hi, bg);
+                let lo = self.lp1[0].lp(x, c.bg);
+                let lo = self.lp1[1].lp(lo, c.bg);
+                let hi = self.hp1[0].hp(x, c.bg);
+                let hi = -self.hp1[1].hp(hi, c.bg);
                 (lo, hi)
             }
             Slope::Db24 => {
-                let c = SvfCoefs::new(g, SQRT_2);
-                let lo = self.lp2[0].lp(x, c);
-                let lo = self.lp2[1].lp(lo, c);
-                let hi = self.hp2[0].hp(x, c);
-                let hi = self.hp2[1].hp(hi, c);
+                let lo = self.lp2[0].lp(x, c.a);
+                let lo = self.lp2[1].lp(lo, c.a);
+                let hi = self.hp2[0].hp(x, c.a);
+                let hi = self.hp2[1].hp(hi, c.a);
                 (lo, hi)
             }
             Slope::Db48 => {
-                let ca = SvfCoefs::new(g, K8_A);
-                let cb = SvfCoefs::new(g, K8_B);
-                let lo = self.lp2[0].lp(x, ca);
-                let lo = self.lp2[1].lp(lo, cb);
-                let lo = self.lp2[2].lp(lo, ca);
-                let lo = self.lp2[3].lp(lo, cb);
-                let hi = self.hp2[0].hp(x, ca);
-                let hi = self.hp2[1].hp(hi, cb);
-                let hi = self.hp2[2].hp(hi, ca);
-                let hi = self.hp2[3].hp(hi, cb);
+                let lo = self.lp2[0].lp(x, c.a);
+                let lo = self.lp2[1].lp(lo, c.b);
+                let lo = self.lp2[2].lp(lo, c.a);
+                let lo = self.lp2[3].lp(lo, c.b);
+                let hi = self.hp2[0].hp(x, c.a);
+                let hi = self.hp2[1].hp(hi, c.b);
+                let hi = self.hp2[2].hp(hi, c.a);
+                let hi = self.hp2[3].hp(hi, c.b);
                 (lo, hi)
             }
         }
@@ -193,15 +210,13 @@ impl ApCell {
     }
 
     #[inline]
-    fn run(&mut self, x: f64, slope: Slope, g: f64) -> f64 {
+    fn run(&mut self, x: f64, slope: Slope, c: &Coefs) -> f64 {
         match slope {
-            Slope::Db12 => self.p1.ap(x, g / (1.0 + g)),
-            Slope::Db24 => self.s2[0].ap(x, SvfCoefs::new(g, SQRT_2)),
+            Slope::Db12 => self.p1.ap(x, c.bg),
+            Slope::Db24 => self.s2[0].ap(x, c.a),
             Slope::Db48 => {
-                let ca = SvfCoefs::new(g, K8_A);
-                let cb = SvfCoefs::new(g, K8_B);
-                let y = self.s2[0].ap(x, ca);
-                self.s2[1].ap(y, cb)
+                let y = self.s2[0].ap(x, c.a);
+                self.s2[1].ap(y, c.b)
             }
         }
     }
@@ -351,9 +366,24 @@ impl Crossover {
         let splits = self.bands - 1;
         let slope = self.slope;
         let smooth = self.smooth;
+        // Coefficients depend on `g` alone, so they are computed per split, not per channel and sample.
+        let mut co = [Coefs::default(); MAX_SPLITS];
+        for (co, &g) in co.iter_mut().zip(&self.g).take(splits) {
+            *co = Coefs::new(g, slope);
+        }
+        let mut moving = true;
         for i in 0..n {
-            for k in 0..splits {
-                self.g[k] += (self.g_target[k] - self.g[k]) * smooth;
+            if moving {
+                // A step that changes no bit leaves `g` where it is for every later step of this block.
+                moving = false;
+                for k in 0..splits {
+                    let g = self.g[k] + (self.g_target[k] - self.g[k]) * smooth;
+                    if g.to_bits() != self.g[k].to_bits() {
+                        self.g[k] = g;
+                        co[k] = Coefs::new(g, slope);
+                        moving = true;
+                    }
+                }
             }
             for c in 0..2 {
                 let x = if c == 0 { in_l[i] as f64 } else { in_r[i] as f64 };
@@ -362,19 +392,18 @@ impl Crossover {
                 let mut bands = [0.0f64; MAX_BANDS];
                 let mut rem = x;
                 for k in 0..splits {
-                    let g = self.g[k];
-                    let (lo, hi) = ch.splits[k].run(rem, slope, g);
+                    let (lo, hi) = ch.splits[k].run(rem, slope, &co[k]);
                     bands[k] = lo;
                     // Phase-align all previously peeled lower bands with split `k`.
                     for (b, v) in bands[..k].iter_mut().enumerate() {
-                        *v = ch.ap[b][k].run(*v, slope, g);
+                        *v = ch.ap[b][k].run(*v, slope, &co[k]);
                     }
                     rem = hi;
                 }
                 bands[splits] = rem;
                 let mut r = x;
                 for k in 0..splits {
-                    r = ch.ref_ap[k].run(r, slope, self.g[k]);
+                    r = ch.ref_ap[k].run(r, slope, &co[k]);
                 }
                 if c == 0 {
                     for b in 0..self.bands {
