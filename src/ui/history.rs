@@ -7,7 +7,7 @@ use std::sync::Arc;
 use openplugin::core::editor::{DamageRect, DamageTracker, SizeRange};
 use openplugin::core::{Editor, Frame};
 use openplugin::dri::goodlookindri::scene::{Rect, Scene};
-use openplugin::dri::SceneCanvas;
+use super::fast::Canvas;
 
 use super::theme::{load_theme, theme};
 use super::{lane_targets, paint_history, settle_scales, HISTORY_COLS};
@@ -16,7 +16,7 @@ use crate::shared::{HistCol, Shared, HIST_LANES};
 pub struct HistoryWindow {
     shared: Arc<Shared>,
     size: (u32, u32),
-    canvas: SceneCanvas,
+    canvas: Canvas,
     damage: DamageTracker,
     cols: Vec<HistCol>,
     values: Vec<f32>,
@@ -27,7 +27,7 @@ impl HistoryWindow {
     pub fn new(shared: Arc<Shared>) -> Self {
         let size = (900, 440);
         let values = shared.params();
-        Self { shared, size, canvas: SceneCanvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES] }
+        Self { shared, size, canvas: Canvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES] }
     }
 
     fn plot(&self) -> (f32, f32, f32, f32) {
@@ -49,7 +49,7 @@ impl Editor for HistoryWindow {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.size = (width.max(360), height.max(220));
-        self.canvas = SceneCanvas::new(self.size.0 as f32, self.size.1 as f32);
+        self.canvas = Canvas::new(self.size.0 as f32, self.size.1 as f32);
         self.damage.add_all();
     }
 
