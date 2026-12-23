@@ -37,11 +37,12 @@ impl<const CAP: usize> Window<CAP> {
 const LANES: usize = 16;
 
 /// `acc[j] = (x[a - i + j] + x[b + i + j]).mul_add(taps[i], acc[j])` for every tap in order.
+/// `x` starts at the lowest sample any tap reads.
 #[inline(always)]
-fn pairs(acc: &mut [f32; LANES], x: &[f32], taps: &[f32], a: usize, b: usize) {
+fn pairs<const M: usize>(acc: &mut [f32; LANES], x: &[f32], taps: &[f32; M], a: usize, b: usize) {
     for (i, &h) in taps.iter().enumerate() {
-        let lo: &[f32; LANES] = x[a - i..a - i + LANES].try_into().unwrap();
-        let hi: &[f32; LANES] = x[b + i..b + i + LANES].try_into().unwrap();
+        let lo = &x[a - i..a - i + LANES];
+        let hi = &x[b + i..b + i + LANES];
         for j in 0..LANES {
             acc[j] = (lo[j] + hi[j]).mul_add(h, acc[j]);
         }
@@ -57,7 +58,7 @@ impl<const CAP: usize> Window<CAP> {
         for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
             let k = k * LANES;
             let mut mids = [0.0; LANES];
-            pairs(&mut mids, a, taps, M + k, M + 1 + k);
+            pairs(&mut mids, &a[k + 1..k + 2 * M + 16], taps, M - 1, M);
             for ((pair, &even), &odd) in out
                 .as_chunks_mut::<2>()
                 .0
@@ -79,8 +80,15 @@ struct Decimator<const CAP: usize> {
 }
 impl<const CAP: usize> Decimator<CAP> {
     #[inline(always)]
-    fn apply(&mut self, x: &[f32], out: &mut [f32], centre: f32, even: &[f32], odd: &[f32]) {
-        let m = odd.len();
+    fn apply<const ME: usize, const MO: usize>(
+        &mut self,
+        x: &[f32],
+        out: &mut [f32],
+        centre: f32,
+        even: &[f32; ME],
+        odd: &[f32; MO],
+    ) {
+        let m = MO;
         let n = out.len();
         for ((pair, e), o) in x
             .as_chunks::<2>()
@@ -94,10 +102,11 @@ impl<const CAP: usize> Decimator<CAP> {
         }
         for (k, out) in out.chunks_mut(LANES).enumerate() {
             let k = k * LANES;
-            let mut y: [f32; LANES] =
-                std::array::from_fn(|j| centre * self.even.samples[m + k + j]);
-            pairs(&mut y, &self.even.samples, even, m - 1 + k, m + 1 + k);
-            pairs(&mut y, &self.odd.samples, odd, m - 1 + k, m + k);
+            let ewin = &self.even.samples[k..k + 2 * m + LANES];
+            let owin = &self.odd.samples[k..k + 2 * m + LANES];
+            let mut y: [f32; LANES] = std::array::from_fn(|j| centre * ewin[m + j]);
+            pairs(&mut y, ewin, even, m - 1, m + 1);
+            pairs(&mut y, owin, odd, m - 1, m);
             out.copy_from_slice(&y[..out.len()]);
         }
         self.even.finish(2 * m, n);
@@ -258,9 +267,15 @@ impl PeakDetector {
         }
     }
     #[inline(always)]
-    fn detect(&self, x: &[f32], peak: &mut [f32], last: &mut f32) {
-        for (k, peak) in peak.chunks_mut(LANES).enumerate() {
-            let x = &x[k * LANES..];
+    fn detect(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
+        let n = peak.len();
+        for c in 0..TILE / LANES {
+            let k = c * LANES;
+            if k >= n {
+                break;
+            }
+            let peak = &mut peak[k..(k + LANES).min(n)];
+            let x = &x[k..k + 2 * LANES + 15];
             let (mut sum, mut diff, mut half) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
             for i in 0..16 {
                 let a: &[f32; LANES] = x[i..i + LANES].try_into().unwrap();
@@ -601,7 +616,7 @@ mod lanes_test {
             Decimator::<{ 4 * TILE + 8 }>::default(),
             Decimator::<{ 4 * TILE + 8 }>::default(),
         );
-        let odd: Vec<f32> = TOP.iter().map(|h| 0.5 * h).collect();
+        let odd: [f32; 4] = TOP.map(|h| 0.5 * h);
         for &n in &sizes {
             let x: Vec<f32> = (0..2 * n).map(|_| next()).collect();
             let (mut oa, mut ob) = (vec![0.0; n], vec![0.0; n]);
@@ -629,7 +644,8 @@ mod lanes_test {
             let p = PeakDetector::for_rate(rate);
             let (mut la, mut lb) = (0.5, 0.5);
             for &n in &sizes {
-                let x: Vec<f32> = (0..TILE + 31).map(|_| next()).collect();
+                let mut x = [0.0f32; TILE + 31];
+                x.iter_mut().for_each(|v| *v = next());
                 let (mut pa, mut pb) = (vec![0.0; n], vec![0.0; n]);
                 p.detect(&x, &mut pa, &mut la);
                 plain_detect(&p, &x, &mut pb, &mut lb);
