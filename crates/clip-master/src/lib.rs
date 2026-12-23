@@ -33,30 +33,40 @@ impl<const CAP: usize> Window<CAP> {
     }
 }
 
-#[inline]
-fn add_pair(out: &mut [f32], a: &[f32], b: &[f32], tap: f32) {
-    for ((y, &x), &z) in out.iter_mut().zip(a).zip(b) {
-        *y = (x + z).mul_add(tap, *y);
+/// Neighbouring outputs computed side by side.
+const LANES: usize = 16;
+
+/// `acc[j] = (x[a - i + j] + x[b + i + j]).mul_add(taps[i], acc[j])` for every tap in order.
+#[inline(always)]
+fn pairs(acc: &mut [f32; LANES], x: &[f32], taps: &[f32], a: usize, b: usize) {
+    for (i, &h) in taps.iter().enumerate() {
+        let lo: &[f32; LANES] = x[a - i..a - i + LANES].try_into().unwrap();
+        let hi: &[f32; LANES] = x[b + i..b + i + LANES].try_into().unwrap();
+        for j in 0..LANES {
+            acc[j] = (lo[j] + hi[j]).mul_add(h, acc[j]);
+        }
     }
 }
 
 impl<const CAP: usize> Window<CAP> {
+    #[inline(always)]
     fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
         let n = x.len();
         self.put(2 * M, x);
         let a = &self.samples;
-        let mut mids = [0.0; 4 * TILE];
-        for (i, &h) in taps.iter().enumerate() {
-            add_pair(&mut mids[..n], &a[M - i..], &a[M + 1 + i..], h);
-        }
-        for ((pair, &even), &odd) in out
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(&a[M..])
-            .zip(&mids[..n])
-        {
-            pair.copy_from_slice(&[even, odd]);
+        for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
+            let k = k * LANES;
+            let mut mids = [0.0; LANES];
+            pairs(&mut mids, a, taps, M + k, M + 1 + k);
+            for ((pair, &even), &odd) in out
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&a[M + k..])
+                .zip(&mids)
+            {
+                pair.copy_from_slice(&[even, odd]);
+            }
         }
         self.finish(2 * M, n);
     }
@@ -68,6 +78,7 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
+    #[inline(always)]
     fn apply(&mut self, x: &[f32], out: &mut [f32], centre: f32, even: &[f32], odd: &[f32]) {
         let m = odd.len();
         let n = out.len();
@@ -81,24 +92,13 @@ impl<const CAP: usize> Decimator<CAP> {
             *e = pair[0];
             *o = pair[1];
         }
-        for (y, &s) in out.iter_mut().zip(&self.even.samples[m..]) {
-            *y = centre * s;
-        }
-        for (i, &h) in even.iter().enumerate() {
-            add_pair(
-                out,
-                &self.even.samples[m - 1 - i..],
-                &self.even.samples[m + 1 + i..],
-                h,
-            );
-        }
-        for (i, &h) in odd.iter().enumerate() {
-            add_pair(
-                out,
-                &self.odd.samples[m - 1 - i..],
-                &self.odd.samples[m + i..],
-                h,
-            );
+        for (k, out) in out.chunks_mut(LANES).enumerate() {
+            let k = k * LANES;
+            let mut y: [f32; LANES] =
+                std::array::from_fn(|j| centre * self.even.samples[m + k + j]);
+            pairs(&mut y, &self.even.samples, even, m - 1 + k, m + 1 + k);
+            pairs(&mut y, &self.odd.samples, odd, m - 1 + k, m + k);
+            out.copy_from_slice(&y[..out.len()]);
         }
         self.even.finish(2 * m, n);
         self.odd.finish(2 * m, n);
@@ -257,41 +257,51 @@ impl PeakDetector {
             half: std::array::from_fn(|i| h(i as f64 - 15.5)),
         }
     }
+    #[inline(always)]
     fn detect(&self, x: &[f32], peak: &mut [f32], last: &mut f32) {
-        let n = peak.len();
-        let (mut sum, mut diff, mut half) = ([0.0; TILE], [0.0; TILE], [0.0; TILE]);
-        for i in 0..16 {
-            let a = &x[i..i + n];
-            let b = &x[31 - i..31 - i + n];
-            for j in 0..n {
-                let pair = a[j] + b[j];
-                sum[j] = pair.mul_add(self.sum[i], sum[j]);
-                diff[j] = (a[j] - b[j]).mul_add(self.diff[i], diff[j]);
-                half[j] = pair.mul_add(self.half[i], half[j]);
+        for (k, peak) in peak.chunks_mut(LANES).enumerate() {
+            let x = &x[k * LANES..];
+            let (mut sum, mut diff, mut half) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
+            for i in 0..16 {
+                let a: &[f32; LANES] = x[i..i + LANES].try_into().unwrap();
+                let b: &[f32; LANES] = x[31 - i..31 - i + LANES].try_into().unwrap();
+                for j in 0..LANES {
+                    let pair = a[j] + b[j];
+                    sum[j] = pair.mul_add(self.sum[i], sum[j]);
+                    diff[j] = (a[j] - b[j]).mul_add(self.diff[i], diff[j]);
+                    half[j] = pair.mul_add(self.half[i], half[j]);
+                }
             }
-        }
-        for j in 0..n {
-            let q = sum[j] + diff[j];
-            let tq = sum[j] - diff[j];
-            let a = x[15 + j];
-            let b = half[j];
-            let (mut mid, mut left, mut right) = (a, *last, q);
-            if q.abs() > mid.abs() {
-                (mid, left, right) = (q, a, b);
+            let tq: [f32; LANES] = std::array::from_fn(|j| sum[j] - diff[j]);
+            let before: [f32; LANES] =
+                std::array::from_fn(|j| if j == 0 { *last } else { tq[j - 1] });
+            *last = tq[peak.len() - 1];
+            let on: &[f32; LANES + 1] = x[15..16 + LANES].try_into().unwrap();
+            let mut refined = [0.0f32; LANES];
+            for j in 0..LANES {
+                let q = sum[j] + diff[j];
+                let (a, b) = (on[j], half[j]);
+                let pick = |c: bool, x: f32, y: f32| if c { x } else { y };
+                let c = q.abs() > a.abs();
+                let (mid, left, right) = (pick(c, q, a), pick(c, a, before[j]), pick(c, b, q));
+                let c = b.abs() > mid.abs();
+                let (mid, left, right) =
+                    (pick(c, b, mid), pick(c, q, left), pick(c, tq[j], right));
+                let c = tq[j].abs() > mid.abs();
+                let (mid, left, right) = (
+                    pick(c, tq[j], mid),
+                    pick(c, b, left),
+                    pick(c, on[j + 1], right),
+                );
+                // A parabola through three signed samples estimates the extremum between grid points.
+                let mag = mid.abs();
+                let curve = (2.0 * mid - left - right).abs();
+                let slope = (right - left).abs().min(curve);
+                refined[j] = mag + 0.125 * slope * slope / curve.max(1e-12);
             }
-            if b.abs() > mid.abs() {
-                (mid, left, right) = (b, q, tq);
+            for (p, r) in peak.iter_mut().zip(refined) {
+                *p = p.max(r);
             }
-            if tq.abs() > mid.abs() {
-                (mid, left, right) = (tq, b, x[16 + j]);
-            }
-            *last = tq;
-            // A parabola through three signed samples estimates the extremum between grid points.
-            let mag = mid.abs();
-            let curve = (2.0 * mid - left - right).abs();
-            let slope = (right - left).abs().min(curve);
-            let refined = mag + 0.125 * slope * slope / curve.max(1e-12);
-            peak[j] = peak[j].max(refined);
         }
     }
 }
@@ -444,6 +454,188 @@ impl ClipEngine for Master {
                 let rail = self.target.ceiling;
                 *l = (*l * gain).clamp(-rail, rail);
                 *r = (*r * gain).clamp(-rail, rail);
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod lanes_test {
+    use super::*;
+
+    fn plain_add_pair(out: &mut [f32], a: &[f32], b: &[f32], tap: f32) {
+        for ((y, &x), &z) in out.iter_mut().zip(a).zip(b) {
+            *y = (x + z).mul_add(tap, *y);
+        }
+    }
+
+    fn plain_interpolate<const CAP: usize, const M: usize>(
+        w: &mut Window<CAP>,
+        x: &[f32],
+        out: &mut [f32],
+        taps: &[f32; M],
+    ) {
+        let n = x.len();
+        w.put(2 * M, x);
+        let a = &w.samples;
+        let mut mids = [0.0; 4 * TILE];
+        for (i, &h) in taps.iter().enumerate() {
+            plain_add_pair(&mut mids[..n], &a[M - i..], &a[M + 1 + i..], h);
+        }
+        for ((pair, &even), &odd) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&a[M..])
+            .zip(&mids[..n])
+        {
+            pair.copy_from_slice(&[even, odd]);
+        }
+        w.finish(2 * M, n);
+    }
+
+    fn plain_apply<const CAP: usize>(
+        d: &mut Decimator<CAP>,
+        x: &[f32],
+        out: &mut [f32],
+        centre: f32,
+        even: &[f32],
+        odd: &[f32],
+    ) {
+        let m = odd.len();
+        let n = out.len();
+        for ((pair, e), o) in x
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&mut d.even.samples[2 * m..])
+            .zip(&mut d.odd.samples[2 * m..])
+        {
+            *e = pair[0];
+            *o = pair[1];
+        }
+        for (y, &s) in out.iter_mut().zip(&d.even.samples[m..]) {
+            *y = centre * s;
+        }
+        for (i, &h) in even.iter().enumerate() {
+            plain_add_pair(
+                out,
+                &d.even.samples[m - 1 - i..],
+                &d.even.samples[m + 1 + i..],
+                h,
+            );
+        }
+        for (i, &h) in odd.iter().enumerate() {
+            plain_add_pair(out, &d.odd.samples[m - 1 - i..], &d.odd.samples[m + i..], h);
+        }
+        d.even.finish(2 * m, n);
+        d.odd.finish(2 * m, n);
+    }
+
+    fn plain_detect(p: &PeakDetector, x: &[f32], peak: &mut [f32], last: &mut f32) {
+        let n = peak.len();
+        let (mut sum, mut diff, mut half) = ([0.0; TILE], [0.0; TILE], [0.0; TILE]);
+        for i in 0..16 {
+            let a = &x[i..i + n];
+            let b = &x[31 - i..31 - i + n];
+            for j in 0..n {
+                let pair = a[j] + b[j];
+                sum[j] = pair.mul_add(p.sum[i], sum[j]);
+                diff[j] = (a[j] - b[j]).mul_add(p.diff[i], diff[j]);
+                half[j] = pair.mul_add(p.half[i], half[j]);
+            }
+        }
+        for j in 0..n {
+            let q = sum[j] + diff[j];
+            let tq = sum[j] - diff[j];
+            let a = x[15 + j];
+            let b = half[j];
+            let (mut mid, mut left, mut right) = (a, *last, q);
+            if q.abs() > mid.abs() {
+                (mid, left, right) = (q, a, b);
+            }
+            if b.abs() > mid.abs() {
+                (mid, left, right) = (b, q, tq);
+            }
+            if tq.abs() > mid.abs() {
+                (mid, left, right) = (tq, b, x[16 + j]);
+            }
+            *last = tq;
+            let mag = mid.abs();
+            let curve = (2.0 * mid - left - right).abs();
+            let slope = (right - left).abs().min(curve);
+            let refined = mag + 0.125 * slope * slope / curve.max(1e-12);
+            peak[j] = peak[j].max(refined);
+        }
+    }
+
+    fn same(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn lanes_match_plain_bit_for_bit() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+            if seed & 0x3ff == 0 {
+                -0.0
+            } else {
+                v * 4.0
+            }
+        };
+        let sizes = [64usize, 37, 1, 63, 16, 64, 31];
+
+        let (mut wa, mut wb) = (Window::<{ TILE + 36 }>::default(), Window::<{ TILE + 36 }>::default());
+        for &n in &sizes {
+            let x: Vec<f32> = (0..n).map(|_| next()).collect();
+            let (mut oa, mut ob) = (vec![0.0; 2 * n], vec![0.0; 2 * n]);
+            wa.interpolate(&x, &mut oa, &OUTER);
+            plain_interpolate(&mut wb, &x, &mut ob, &OUTER);
+            assert!(same(&oa, &ob), "interpolate n={n}");
+            assert!(same(&wa.samples, &wb.samples), "interpolate window n={n}");
+        }
+
+        let (mut da, mut db) = (
+            Decimator::<{ 4 * TILE + 8 }>::default(),
+            Decimator::<{ 4 * TILE + 8 }>::default(),
+        );
+        let odd: Vec<f32> = TOP.iter().map(|h| 0.5 * h).collect();
+        for &n in &sizes {
+            let x: Vec<f32> = (0..2 * n).map(|_| next()).collect();
+            let (mut oa, mut ob) = (vec![0.0; n], vec![0.0; n]);
+            da.apply(&x, &mut oa, 0.5, &[], &odd);
+            plain_apply(&mut db, &x, &mut ob, 0.5, &[], &odd);
+            assert!(same(&oa, &ob), "apply n={n}");
+            assert!(same(&da.even.samples, &db.even.samples), "apply even n={n}");
+            assert!(same(&da.odd.samples, &db.odd.samples), "apply odd n={n}");
+        }
+        let (mut da, mut db) = (
+            Decimator::<{ TILE + 36 }>::default(),
+            Decimator::<{ TILE + 36 }>::default(),
+        );
+        for &n in &sizes {
+            let x: Vec<f32> = (0..2 * n).map(|_| next()).collect();
+            let (mut oa, mut ob) = (vec![0.0; n], vec![0.0; n]);
+            da.apply(&x, &mut oa, 0.7, &OUTER, &OUTER);
+            plain_apply(&mut db, &x, &mut ob, 0.7, &OUTER, &OUTER);
+            assert!(same(&oa, &ob), "apply full n={n}");
+            assert!(same(&da.even.samples, &db.even.samples), "apply full even n={n}");
+            assert!(same(&da.odd.samples, &db.odd.samples), "apply full odd n={n}");
+        }
+
+        for rate in [44_100.0, 48_000.0] {
+            let p = PeakDetector::for_rate(rate);
+            let (mut la, mut lb) = (0.5, 0.5);
+            for &n in &sizes {
+                let x: Vec<f32> = (0..TILE + 31).map(|_| next()).collect();
+                let (mut pa, mut pb) = (vec![0.0; n], vec![0.0; n]);
+                p.detect(&x, &mut pa, &mut la);
+                plain_detect(&p, &x, &mut pb, &mut lb);
+                assert!(same(&pa, &pb), "detect rate={rate} n={n}");
+                assert_eq!(la.to_bits(), lb.to_bits(), "detect last rate={rate} n={n}");
             }
         }
     }
