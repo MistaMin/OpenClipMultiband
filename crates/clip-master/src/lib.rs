@@ -191,9 +191,9 @@ impl Channel {
         self.inner_up.interpolate(x2, x4, &INNER);
         let mut x8 = [0.0; TILE * 8];
         let x8 = &mut x8[..8 * n];
-        self.top_up.interpolate(x4, x8, &TOP);
+        self.top_up
+            .interpolate(x4, &mut self.intervals.samples[9..9 + 8 * n], &TOP);
         // Read the centred tangent eight oversampled ticks behind the input.
-        self.intervals.put(9, x8);
         let v = &self.intervals.samples;
         for (i, (out, &ctl)) in x8.as_chunks_mut::<8>().0.iter_mut().zip(ctrl).enumerate() {
             for (j, a) in out.iter_mut().enumerate() {
@@ -207,8 +207,8 @@ impl Channel {
         self.top_down.apply(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
         self.inner_down
             .apply(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
-        self.down.apply(x2, x, bank.centre, &bank.even, &bank.odd);
-        self.audio.put(31, x);
+        self.down
+            .apply(x2, &mut self.audio.samples[31..31 + n], bank.centre, &bank.even, &bank.odd);
         probe.detect(&self.audio.samples, peak, &mut self.last_quarter);
         let emit = 31 - FORECAST_DELAY;
         x.copy_from_slice(&self.audio.samples[emit..emit + n]);
@@ -277,8 +277,7 @@ impl PeakDetector {
                 std::array::from_fn(|j| if j == 0 { *last } else { tq[j - 1] });
             *last = tq[peak.len() - 1];
             let on: &[f32; LANES + 1] = x[15..16 + LANES].try_into().unwrap();
-            let mut refined = [0.0f32; LANES];
-            for j in 0..LANES {
+            let refined: [f32; LANES] = std::array::from_fn(|j| {
                 let q = sum[j] + diff[j];
                 let (a, b) = (on[j], half[j]);
                 let pick = |c: bool, x: f32, y: f32| if c { x } else { y };
@@ -297,8 +296,8 @@ impl PeakDetector {
                 let mag = mid.abs();
                 let curve = (2.0 * mid - left - right).abs();
                 let slope = (right - left).abs().min(curve);
-                refined[j] = mag + 0.125 * slope * slope / curve.max(1e-12);
-            }
+                mag + 0.125 * slope * slope / curve.max(1e-12)
+            });
             for (p, r) in peak.iter_mut().zip(refined) {
                 *p = p.max(r);
             }
