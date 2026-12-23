@@ -56,10 +56,15 @@ impl Editor for HistoryWindow {
     fn tick(&mut self, dt: f32) {
         // One column per pixel, up to everything the ring keeps.
         let want = (self.plot().2 as usize).saturating_sub(4).min(HISTORY_COLS);
-        self.cols = self.shared.read_history(want);
-        self.values = self.shared.params();
-        settle_scales(&mut self.scales, &lane_targets(&self.cols, &self.values), dt);
-        self.damage.add_all();
+        let cols = self.shared.read_history(want);
+        let values = self.shared.params();
+        let mut scales = self.scales;
+        settle_scales(&mut scales, &lane_targets(&cols, &values), dt);
+        // Damage only when the columns, the parameters or the settled scales changed bits.
+        if cols != self.cols || values != self.values || scales != self.scales {
+            self.damage.add_all();
+            (self.cols, self.values, self.scales) = (cols, values, scales);
+        }
     }
 
     fn damage(&mut self) -> Option<Vec<DamageRect>> {
@@ -104,6 +109,27 @@ mod tests {
         assert_eq!((f.width, f.height), (1400, 700));
         w.resize(10, 10);
         assert_eq!(w.size(), (360, 220), "kept above the minimum");
+    }
+
+    /// A tick with no new data marks nothing, so the window keeps its frame.
+    #[test]
+    fn idle_tick_marks_nothing() {
+        let shared = Arc::new(Shared::default());
+        let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+        for c in col.iter_mut() {
+            *c = [-1.2, 1.2, -0.7, 0.7];
+        }
+        for _ in 0..2000 {
+            shared.push_history(&col);
+        }
+        let mut w = HistoryWindow::new(shared);
+        w.tick(1.0 / 30.0);
+        // The first tick paints: everything is marked.
+        assert!(w.damage.pending().is_none(), "the first tick must paint");
+        w.damage.clear();
+        w.tick(1.0 / 30.0);
+        // Nothing changed: nothing is marked.
+        assert!(w.damage.is_clean(), "an idle tick must not damage");
     }
 
     /// At the widest window the history still has a column for every pixel (no blank start).
