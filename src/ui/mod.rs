@@ -319,6 +319,8 @@ pub struct ClipEditor {
     /// The spectra's sample rate, and whether the bands have settled to the current taps.
     spec_sr: Option<u32>,
     spec_rest: bool,
+    /// Scratch for the newest taps when the head moved.
+    tap_new: Vec<f32>,
 }
 
 pub fn make_editor(host: EditorHost) -> Option<Box<dyn Editor>> {
@@ -357,6 +359,7 @@ impl ClipEditor {
             target_values: Vec::new(),
             spec_sr: None,
             spec_rest: false,
+            tap_new: vec![0.0; MB_SPEC_SIZE],
         };
         e.build();
         e.refresh_curve();
@@ -835,18 +838,30 @@ impl Editor for ClipEditor {
         let Some(sh) = self.shared.clone() else { return };
         let mut dirty = false;
         let (hist_head, tap_head) = sh.ring_heads();
+        let col_eq = |a: &HistCol, b: &HistCol| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits());
         let mut targets_dirty = false;
         if self.hist_head != Some(hist_head) {
-            self.hist_head = Some(hist_head);
-            let history = sh.read_history((HIST_RECT.2 - 4.0) as usize);
-            let same = history.len() == self.history.len()
-                && history.iter().zip(&self.history).all(|(a, b)| {
-                    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits())
-                });
-            if !same {
-                self.history = history;
-                dirty = true;
-                targets_dirty = true;
+            let n = (HIST_RECT.2 - 4.0) as usize;
+            let d = self.hist_head.map_or(0, |h| hist_head.wrapping_sub(h));
+            let mut same = false;
+            if d > 0 && d <= n && self.history.len() == n {
+                let tail = sh.read_history(d);
+                if sh.ring_heads().0 == hist_head && tail.len() == d {
+                    same = (0..n - d).all(|i| col_eq(&self.history[i], &self.history[i + d]))
+                        && tail.iter().zip(&self.history[n - d..]).all(|(a, b)| col_eq(a, b));
+                }
+            }
+            if same {
+                self.hist_head = Some(hist_head);
+            } else {
+                let history = sh.read_history(n);
+                self.hist_head = if sh.ring_heads().0 == hist_head { Some(hist_head) } else { None };
+                let same = history.len() == self.history.len() && history.iter().zip(&self.history).all(|(a, b)| col_eq(a, b));
+                if !same {
+                    self.history = history;
+                    dirty = true;
+                    targets_dirty = true;
+                }
             }
         }
         if self.target_values.len() != self.values.len()
@@ -878,11 +893,39 @@ impl Editor for ClipEditor {
             self.auto_gain_db = auto_gain_db;
         }
         if self.tap_head != Some(tap_head) {
-            self.tap_head = Some(tap_head);
-            for (c, tap) in self.taps.iter_mut().enumerate() {
-                sh.read_tap(c, tap);
+            let n = self.taps[0].len();
+            let d = self.tap_head.map_or(0, |h| tap_head.wrapping_sub(h));
+            if d > 0 && d <= n {
+                let mut changed = false;
+                for (c, tap) in self.taps.iter_mut().enumerate() {
+                    sh.read_tap(c, &mut self.tap_new[..d]);
+                    let same = tap[..n - d].iter().zip(&tap[d..]).all(|(x, y)| x.to_bits() == y.to_bits())
+                        && self.tap_new[..d].iter().zip(&tap[n - d..]).all(|(x, y)| x.to_bits() == y.to_bits());
+                    if !same {
+                        tap.copy_within(d..n, 0);
+                        tap[n - d..].copy_from_slice(&self.tap_new[..d]);
+                        changed = true;
+                    }
+                }
+                if sh.ring_heads().1 != tap_head {
+                    for (c, tap) in self.taps.iter_mut().enumerate() {
+                        sh.read_tap(c, tap);
+                    }
+                    self.tap_head = None;
+                    self.spec_rest = false;
+                } else {
+                    self.tap_head = Some(tap_head);
+                    if changed {
+                        self.spec_rest = false;
+                    }
+                }
+            } else {
+                for (c, tap) in self.taps.iter_mut().enumerate() {
+                    sh.read_tap(c, tap);
+                }
+                self.tap_head = Some(tap_head);
+                self.spec_rest = false;
             }
-            self.spec_rest = false;
         }
         let sr = sh.sample_rate();
         if self.spec_sr != Some(sr.to_bits()) {
@@ -1364,7 +1407,8 @@ mod tests {
         feed(&shared, 700, 1.4);
         push_taps(1);
         let mut rested = 0;
-        for k in 0..420 {
+        let mut silent_same = 0;
+        for k in 0..540 {
             if k == 20 {
                 feed(&shared, 5, 1.6);
                 push_taps(2);
@@ -1372,6 +1416,15 @@ mod tests {
             }
             if k == 60 {
                 push_taps(3);
+            }
+            if k >= 420 {
+                // A stopped host goes on sending silence: the ring heads move, the bits do not.
+                let col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+                for _ in 0..7 {
+                    shared.push_history(&col);
+                }
+                let zero = vec![0.0f32; 1600];
+                shared.push_taps([&zero, &zero], [&zero, &zero]);
             }
             let (old_history, old_scales, old_popped, old_ag) = (p_history.clone(), p_scales, p_popped, p_ag);
             let old_db = [p_spec[0].db.clone(), p_spec[1].db.clone()];
@@ -1416,9 +1469,11 @@ mod tests {
             if !want_dirty {
                 assert_eq!(e.history.as_ptr(), old_history_ptr, "history copied at rest {k}");
                 rested += 1;
+                silent_same += usize::from(k >= 420);
             }
         }
         assert!(rested > 10, "the test should reach rest, got {rested}");
+        assert!(silent_same > 5, "silence should be checked at rest, got {silent_same}");
     }
 
     #[test]
