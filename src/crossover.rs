@@ -379,11 +379,11 @@ impl Crossover {
             if moving {
                 // A step that changes no bit leaves `g` where it is for every later step of this block.
                 moving = false;
-                for k in 0..splits {
+                for (k, c) in co.iter_mut().enumerate().take(splits) {
                     let g = self.g[k] + (self.g_target[k] - self.g[k]) * smooth;
                     if g.to_bits() != self.g[k].to_bits() {
                         self.g[k] = g;
-                        co[k] = Coefs::new(g, slope);
+                        *c = Coefs::new(g, slope);
                         moving = true;
                     }
                 }
