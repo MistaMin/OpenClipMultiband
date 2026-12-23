@@ -311,6 +311,14 @@ pub struct ClipEditor {
     /// The active curve, sampled, and the settings it was sampled at.
     curve: Vec<f32>,
     curve_key: Option<Vec<u32>>,
+    /// Ring heads of the last copies, and the lanes' targets and values they were taken from.
+    hist_head: Option<usize>,
+    tap_head: Option<usize>,
+    hist_target: [f32; HIST_LANES],
+    target_values: Vec<f32>,
+    /// The spectra's sample rate, and whether the bands have settled to the current taps.
+    spec_sr: Option<u32>,
+    spec_rest: bool,
 }
 
 pub fn make_editor(host: EditorHost) -> Option<Box<dyn Editor>> {
@@ -343,6 +351,12 @@ impl ClipEditor {
             drawing: None,
             curve: vec![0.0; TAB],
             curve_key: None,
+            hist_head: None,
+            tap_head: None,
+            hist_target: [0.0; HIST_LANES],
+            target_values: Vec::new(),
+            spec_sr: None,
+            spec_rest: false,
         };
         e.build();
         e.refresh_curve();
@@ -819,24 +833,89 @@ impl Editor for ClipEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
-        self.history = sh.read_history((HIST_RECT.2 - 4.0) as usize);
-        settle_scales(&mut self.hist_scale, &lane_targets(&self.history, &self.values), dt);
-        self.popped = pops::is_open(&sh);
-        self.auto_gain_db = sh.auto_gain_db();
-        for (c, tap) in self.taps.iter_mut().enumerate() {
-            sh.read_tap(c, tap);
+        let mut dirty = false;
+        let (hist_head, tap_head) = sh.ring_heads();
+        let mut targets_dirty = false;
+        if self.hist_head != Some(hist_head) {
+            self.hist_head = Some(hist_head);
+            let history = sh.read_history((HIST_RECT.2 - 4.0) as usize);
+            let same = history.len() == self.history.len()
+                && history.iter().zip(&self.history).all(|(a, b)| {
+                    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits())
+                });
+            if !same {
+                self.history = history;
+                dirty = true;
+                targets_dirty = true;
+            }
+        }
+        if self.target_values.len() != self.values.len()
+            || self.values.iter().zip(&self.target_values).any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            self.target_values.clear();
+            self.target_values.extend_from_slice(&self.values);
+            targets_dirty = true;
+        }
+        if targets_dirty {
+            self.hist_target = lane_targets(&self.history, &self.values);
+        }
+        let mut scales = self.hist_scale;
+        if scales.iter().zip(&self.hist_target).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            settle_scales(&mut scales, &self.hist_target, dt);
+            if scales.iter().zip(&self.hist_scale).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                dirty = true;
+                self.hist_scale = scales;
+            }
+        }
+        let popped = pops::is_open(&sh);
+        if popped != self.popped {
+            dirty = true;
+            self.popped = popped;
+        }
+        let auto_gain_db = sh.auto_gain_db();
+        if auto_gain_db.to_bits() != self.auto_gain_db.to_bits() {
+            dirty = true;
+            self.auto_gain_db = auto_gain_db;
+        }
+        if self.tap_head != Some(tap_head) {
+            self.tap_head = Some(tap_head);
+            for (c, tap) in self.taps.iter_mut().enumerate() {
+                sh.read_tap(c, tap);
+            }
+            self.spec_rest = false;
         }
         let sr = sh.sample_rate();
-        let [a, b, c, d] = &self.taps;
-        self.mb_spec[0].update(a, Some(b), sr, dt);
-        self.mb_spec[1].update(c, Some(d), sr, dt);
+        if self.spec_sr != Some(sr.to_bits()) {
+            self.spec_sr = Some(sr.to_bits());
+            self.spec_rest = false;
+        }
+        if !self.spec_rest {
+            let old: [[f32; MB_SPEC_BINS]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| self.mb_spec[k].db[i]));
+            let [a, b, c, d] = &self.taps;
+            self.mb_spec[0].update(a, Some(b), sr, dt);
+            self.mb_spec[1].update(c, Some(d), sr, dt);
+            let changed = (0..2).any(|k| self.mb_spec[k].db.iter().zip(&old[k]).any(|(a, b)| a.to_bits() != b.to_bits()));
+            if changed {
+                dirty = true;
+            } else {
+                // No band moved: where a fall would move it, each band equals its input level.
+                let fall = 40.0 * dt.max(0.0);
+                self.spec_rest = dt > 0.0 && old.iter().flatten().all(|&x| x - fall < x);
+            }
+        }
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
+        let old = self.meters;
         for c in 0..2 {
             self.meters[0][c] = to_db(pin[c]).max(self.meters[0][c] - fall);
             self.meters[1][c] = to_db(pout[c]).max(self.meters[1][c] - fall);
         }
-        self.damage.add_all();
+        if self.meters.iter().flatten().zip(old.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            dirty = true;
+        }
+        if dirty {
+            self.damage.add_all();
+        }
     }
 
     fn damage(&mut self) -> Option<Vec<DamageRect>> {
@@ -1255,6 +1334,91 @@ mod tests {
         v[P_ALL_CEILING] = -24.0;
         let t = lane_targets(&[col], &v);
         assert!((t[1] - 0.945).abs() < 1e-3, "{t:?}");
+    }
+
+    #[test]
+    fn tick_matches_the_plain_update_bit_for_bit() {
+        fn hist_bits(a: &[HistCol], b: &[HistCol]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x.iter().flatten().zip(y.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits()))
+        }
+        fn flat_bits(a: &[f32], b: &[f32]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        let shared = Arc::new(Shared::default());
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        let dt = 1.0 / 30.0;
+        let mut p_history: Vec<HistCol> = Vec::new();
+        let mut p_scales = [0.0f32; HIST_LANES];
+        let mut p_popped = false;
+        let mut p_ag = 0.0f32;
+        let mut p_taps: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; MB_SPEC_SIZE]);
+        let mut p_spec: [analyser::Spectrum; 2] = std::array::from_fn(|_| analyser::Spectrum::new(MB_SPEC_SIZE, MB_SPEC_BINS, FREQ_MIN, FREQ_MAX));
+        let mut p_meters = [[-200.0f32; 2]; 2];
+        let push_taps = |n: u32| {
+            let pre: Vec<f32> = (0..900).map(|i| 0.4 * ((i + n as usize * 37) as f32 * 0.013).sin() + 0.1 * ((i + n as usize * 37) as f32 * 0.19).cos()).collect();
+            let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.25, 0.25)).collect();
+            shared.push_taps([&pre, &pre], [&post, &post]);
+        };
+        feed(&shared, 700, 1.4);
+        push_taps(1);
+        let mut rested = 0;
+        for k in 0..420 {
+            if k == 20 {
+                feed(&shared, 5, 1.6);
+                push_taps(2);
+                shared.set_auto_gain(-1.5);
+            }
+            if k == 60 {
+                push_taps(3);
+            }
+            let (old_history, old_scales, old_popped, old_ag) = (p_history.clone(), p_scales, p_popped, p_ag);
+            let old_db = [p_spec[0].db.clone(), p_spec[1].db.clone()];
+            let old_meters = p_meters;
+            let old_history_ptr = e.history.as_ptr();
+            // The old tick, on the same inputs.
+            p_history = shared.read_history((HIST_RECT.2 - 4.0) as usize);
+            let targets = lane_targets(&p_history, &e.values);
+            settle_scales(&mut p_scales, &targets, dt);
+            p_popped = pops::is_open(&shared);
+            p_ag = shared.auto_gain_db();
+            for (c, tap) in p_taps.iter_mut().enumerate() {
+                shared.read_tap(c, tap);
+            }
+            let sr = shared.sample_rate();
+            let [a, b, c, d] = &p_taps;
+            p_spec[0].update(a, Some(b), sr, dt);
+            p_spec[1].update(c, Some(d), sr, dt);
+            let (pin, pout) = shared.take_peaks();
+            let fall = 24.0 * dt;
+            for c in 0..2 {
+                p_meters[0][c] = to_db(pin[c]).max(p_meters[0][c] - fall);
+                p_meters[1][c] = to_db(pout[c]).max(p_meters[1][c] - fall);
+            }
+            let want_dirty = !hist_bits(&old_history, &p_history)
+                || !flat_bits(&old_scales, &p_scales)
+                || old_popped != p_popped
+                || old_ag.to_bits() != p_ag.to_bits()
+                || !flat_bits(&old_db[0], &p_spec[0].db)
+                || !flat_bits(&old_db[1], &p_spec[1].db)
+                || old_meters.iter().flatten().zip(p_meters.iter().flatten()).any(|(x, y)| x.to_bits() != y.to_bits());
+            shared.peaks(pin, pout);
+            e.damage.clear();
+            e.tick(dt);
+            assert!(hist_bits(&e.history, &p_history), "history differs at {k}");
+            assert!(flat_bits(&e.hist_scale, &p_scales), "scales differ at {k}");
+            assert_eq!(e.popped, p_popped, "popped differs at {k}");
+            assert_eq!(e.auto_gain_db.to_bits(), p_ag.to_bits(), "auto gain differs at {k}");
+            assert!(flat_bits(&e.mb_spec[0].db, &p_spec[0].db) && flat_bits(&e.mb_spec[1].db, &p_spec[1].db), "spectrum differs at {k}");
+            assert!(e.meters.iter().flatten().zip(p_meters.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()), "meters differ at {k}");
+            assert_eq!(e.damage.pending().is_none(), want_dirty, "damage at {k}: want {want_dirty}");
+            if !want_dirty {
+                assert_eq!(e.history.as_ptr(), old_history_ptr, "history copied at rest {k}");
+                rested += 1;
+            }
+        }
+        assert!(rested > 10, "the test should reach rest, got {rested}");
     }
 
     #[test]
