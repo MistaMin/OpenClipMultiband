@@ -193,6 +193,8 @@ pub const OS_LABELS: &[&str] = &["1x", "4x", "8x", "16x", "32x", "64x"];
 const OS_STAGES: [usize; 6] = [0, 2, 3, 4, 5, 6];
 const MAX_STAGES: usize = 6;
 const MAX_FACTOR: usize = 1 << MAX_STAGES;
+/// Host samples per pass through the oversampling filters.
+const TILE: usize = 32;
 
 impl Aa {
     pub fn from_index(i: usize) -> Self {
@@ -446,6 +448,8 @@ pub struct Shaped<S: Shaper> {
     fs: f64,
     up: [Vec<Up>; 2],
     down: [Vec<Down>; 2],
+    /// Work space of `process`: one tile at the top rate, twice per channel.
+    tile: [Vec<f32>; 4],
     /// Delay of each stage's up (and of its down) filter, in that stage's samples.
     stage_delay: Vec<usize>,
     ach: [AaChan; 2],
@@ -468,6 +472,7 @@ impl<S: Shaper> Shaped<S> {
             fs: 48_000.0,
             up: [Vec::new(), Vec::new()],
             down: [Vec::new(), Vec::new()],
+            tile: Default::default(),
             stage_delay: Vec::new(),
             ach: [AaChan::new(1), AaChan::new(1)],
             pad: [[0.0; MAX_FACTOR]; 2],
@@ -548,6 +553,7 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
         self.stage_delay = branches.iter().map(|b| b.len() - 1).collect();
         self.up = std::array::from_fn(|_| branches.iter().map(|b| Up::new(b)).collect());
         self.down = std::array::from_fn(|_| branches.iter().map(|b| Down::new(b)).collect());
+        self.tile = std::array::from_fn(|_| vec![0.0; TILE * MAX_FACTOR]);
         let max_rate = self.fs * MAX_FACTOR as f64;
         let cap = (max_rate * 2e-3).round() as usize + 1;
         self.ach = [AaChan::new(cap), AaChan::new(cap)];
@@ -588,16 +594,13 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         let st = self.stages;
-        let mut a = [[0.0f32; MAX_FACTOR]; 2];
-        let mut b = [[0.0f32; MAX_FACTOR]; 2];
-        for i in 0..n {
-            if st == 0 {
-                let y = self.frame([left[i] as f64, right[i] as f64]);
-                (left[i], right[i]) = (y[0] as f32, y[1] as f32);
-                continue;
-            }
-            (a[0][0], a[1][0]) = (left[i], right[i]);
-            let mut len = 1;
+        let mut tile = std::mem::take(&mut self.tile);
+        let [a0, a1, b0, b1] = &mut tile;
+        let (mut a, mut b) = ([&mut a0[..], &mut a1[..]], [&mut b0[..], &mut b1[..]]);
+        for (left, right) in left[..n].chunks_mut(TILE).zip(right[..n].chunks_mut(TILE)) {
+            let mut len = left.len();
+            a[0][..len].copy_from_slice(left);
+            a[1][..len].copy_from_slice(right);
             for s in 0..st {
                 for c in 0..2 {
                     for j in 0..len {
@@ -622,8 +625,10 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
                 }
                 std::mem::swap(&mut a, &mut b);
             }
-            (left[i], right[i]) = (a[0][0], a[1][0]);
+            left.copy_from_slice(&a[0][..len]);
+            right.copy_from_slice(&a[1][..len]);
         }
+        self.tile = tile;
     }
 }
 
