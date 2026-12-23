@@ -156,42 +156,45 @@ impl Coefs {
     }
 }
 
-/// One two-way Linkwitz-Riley split.
+/// One two-way Linkwitz-Riley split. The low and high chains' first sections get the same input from the same
+/// state (both start at zero and see the same samples), so one section serves both.
 #[derive(Clone, Copy, Default)]
 struct SplitCell {
-    lp1: [OnePole; 2],
-    hp1: [OnePole; 2],
-    lp2: [Svf2; 4],
-    hp2: [Svf2; 4],
+    /// 12 dB: the first 1-pole section, shared by the low and high chains.
+    p0: OnePole,
+    /// 12 dB: the second section of the low chain (`[0]`) and of the high chain (`[1]`).
+    p: [OnePole; 2],
+    /// 24 and 48 dB: the first SVF section, shared by the low and high chains.
+    s0: Svf2,
+    /// 24 and 48 dB: the later sections of the low chain.
+    lo: [Svf2; 3],
+    /// 24 and 48 dB: the later sections of the high chain.
+    hi: [Svf2; 3],
 }
 
 impl SplitCell {
-    /// Low and high outputs for one input. `S` is the slope: 0 for 12 dB, 1 for 24 dB, 2 for 48 dB.
+    /// Low and high outputs, and the first all-pass section's output, for one input. `S` is the slope.
     #[inline(always)]
-    fn run<const S: u8>(&mut self, x: F2, c: &Coefs) -> (F2, F2) {
+    fn run<const S: u8>(&mut self, x: F2, c: &Coefs) -> (F2, F2, F2) {
         if S == 0 {
-            let lo = self.lp1[0].lp(x, c.bg);
-            let lo = self.lp1[1].lp(lo, c.bg);
-            let hi = x - self.hp1[0].lp(x, c.bg);
-            let hi = -(hi - self.hp1[1].lp(hi, c.bg));
-            (lo, hi)
-        } else if S == 1 {
-            let lo = self.lp2[0].tick(x, &c.a).0;
-            let lo = self.lp2[1].tick(lo, &c.a).0;
-            let hi = self.hp2[0].tick(x, &c.a).2;
-            let hi = self.hp2[1].tick(hi, &c.a).2;
-            (lo, hi)
-        } else {
-            let lo = self.lp2[0].tick(x, &c.a).0;
-            let lo = self.lp2[1].tick(lo, &c.b).0;
-            let lo = self.lp2[2].tick(lo, &c.a).0;
-            let lo = self.lp2[3].tick(lo, &c.b).0;
-            let hi = self.hp2[0].tick(x, &c.a).2;
-            let hi = self.hp2[1].tick(hi, &c.b).2;
-            let hi = self.hp2[2].tick(hi, &c.a).2;
-            let hi = self.hp2[3].tick(hi, &c.b).2;
-            (lo, hi)
+            let y = self.p0.lp(x, c.bg);
+            let lo = self.p[0].lp(y, c.bg);
+            let h = x - y;
+            let hi = -(h - self.p[1].lp(h, c.bg));
+            return (lo, hi, splat(2.0) * y - x);
         }
+        let (lp, bp, hp) = self.s0.tick(x, &c.a);
+        let ap = x - c.a.k2 * bp;
+        if S == 1 {
+            return (self.lo[0].tick(lp, &c.a).0, self.hi[0].tick(hp, &c.a).2, ap);
+        }
+        let lo = self.lo[0].tick(lp, &c.b).0;
+        let lo = self.lo[1].tick(lo, &c.a).0;
+        let lo = self.lo[2].tick(lo, &c.b).0;
+        let hi = self.hi[0].tick(hp, &c.b).2;
+        let hi = self.hi[1].tick(hi, &c.a).2;
+        let hi = self.hi[2].tick(hi, &c.b).2;
+        (lo, hi, ap)
     }
 }
 
@@ -209,10 +212,16 @@ impl ApCell {
             return splat(2.0) * self.p1.lp(x, c.bg) - x;
         }
         let y = x - c.a.k2 * self.s2[0].tick(x, &c.a).1;
-        if S == 1 {
-            y
-        } else {
+        self.second::<S>(y, c)
+    }
+
+    /// The all-pass section after the first one, for an input whose first section ran in its split.
+    #[inline(always)]
+    fn second<const S: u8>(&mut self, y: F2, c: &Coefs) -> F2 {
+        if S == 2 {
             y - c.b.k2 * self.s2[1].tick(y, &c.b).1
+        } else {
+            y
         }
     }
 }
@@ -384,13 +393,14 @@ impl Crossover {
             let (mut rem, mut r) = (x, x);
             for k in 0..splits {
                 let c = &co[k];
-                let (lo, hi) = self.splits[k].run::<S>(rem, c);
+                let (lo, hi, ap) = self.splits[k].run::<S>(rem, c);
                 bands[k] = lo;
                 // Phase-align all previously peeled lower bands with split `k`.
                 for (b, v) in bands[..k].iter_mut().enumerate() {
                     *v = self.ap[b][k].run::<S>(*v, c);
                 }
-                r = self.ref_ap[k].run::<S>(r, c);
+                // The reference's first all-pass at split 0 is the split's own first section: same input, same state.
+                r = if k == 0 { self.ref_ap[0].second::<S>(ap, c) } else { self.ref_ap[k].run::<S>(r, c) };
                 rem = hi;
             }
             bands[splits] = rem;
