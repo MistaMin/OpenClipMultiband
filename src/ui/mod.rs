@@ -27,6 +27,9 @@ mod popx11;
 pub mod raster;
 pub mod theme;
 
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::sync::Arc;
 
 use openplugin::core::editor::{AccessAction, AccessNode, AccessRange, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip};
@@ -983,11 +986,13 @@ impl Editor for ClipEditor {
         }
         let mut layer = Scene::new();
         self.paint_layer(&mut layer);
+        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let mut live = Scene::new();
         self.paint_live(&mut live);
         let damage = self.damage.pending();
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        self.damage.clear();
+        // The scene was built at another window's scale: paint once more.
+        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() { self.damage.add_all() } else { self.damage.clear() }
         frame
     }
 
@@ -1478,6 +1483,44 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_built_at_another_scale_asks_for_one_more() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+        }
+        let fresh = || {
+            let mut f = editor(4);
+            f.bind(Some(shared.clone() as EditorState));
+            f.tick(dt);
+            f.damage.add_all();
+            let _ = f.render(2.0);
+            f.render(2.0).pixels.to_vec()
+        };
+        let want = fresh();
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let _ = e.render(1.0);
+        let _ = e.render(2.0);
+        e.tick(dt);
+        assert!(e.damage().is_none_or(|d| !d.is_empty()), "a frame built at another scale must be repainted");
+        assert_eq!(e.render(2.0).pixels, want.as_slice(), "second frame at 2.0 differs from a fresh window");
+        let mut other = history::HistoryWindow::new(shared.clone());
+        other.tick(dt);
+        let _ = other.render(1.0);
+        let _ = e.render(2.0);
+        e.tick(dt);
+        assert!(e.damage().is_none_or(|d| !d.is_empty()), "a frame after the other window's scale must be repainted");
+        assert_eq!(e.render(2.0).pixels, want.as_slice(), "frame after the other window differs from a fresh window");
+    }
+
+    #[test]
     fn meters_read_and_fall_as_specified() {
         for hz in [30.0f32, 60.0] {
             let shared = Arc::new(Shared::default());
@@ -1497,6 +1540,7 @@ mod tests {
     #[test]
     #[ignore]
     fn frame_cost() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (bands, open) in [(4usize, false), (4, true), (6, true)] {
             let shared = Arc::new(Shared::default());
             let mut e = editor(bands);
@@ -1530,6 +1574,7 @@ mod tests {
     #[test]
     #[ignore]
     fn heavy_clipping_history() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use openplugin::prelude::Plugin;
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
@@ -1591,6 +1636,7 @@ mod tests {
     #[test]
     #[ignore]
     fn screenshots() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
         let scale: f32 = std::env::var("SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);

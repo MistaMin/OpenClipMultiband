@@ -87,6 +87,7 @@ mod tests {
 
     #[test]
     fn resizes_and_draws_from_shared_state_alone() {
+        let _scale = crate::ui::SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = Arc::new(Shared::default());
         let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
         for c in col.iter_mut() {
