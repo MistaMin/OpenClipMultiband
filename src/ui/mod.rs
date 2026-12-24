@@ -303,6 +303,8 @@ pub struct ClipEditor {
     keys_active: bool,
     canvas: SceneCanvas,
     damage: DamageTracker,
+    /// Built at another window's scale: repaint once at our own.
+    rescale: bool,
     /// The open Algorithm or Anti-Alias list.
     popover: Option<kit::Popover>,
     /// The history is open in a window of its own.
@@ -350,6 +352,7 @@ impl ClipEditor {
             keys_active: true,
             canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
             damage: DamageTracker::new(),
+            rescale: false,
             popover: None,
             popped: false,
             hist_scale: [0.0; HIST_LANES],
@@ -986,13 +989,15 @@ impl Editor for ClipEditor {
         }
         let mut layer = Scene::new();
         self.paint_layer(&mut layer);
+        if self.rescale { openplugin::dri::goodlookindri::hardware::set_device_scale(scale); }
         let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let mut live = Scene::new();
         self.paint_live(&mut live);
         let damage = self.damage.pending();
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        // The scene was built at another window's scale: paint once more.
-        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() { self.damage.add_all() } else { self.damage.clear() }
+        // Built at another window's scale: paint once more, this time at our own.
+        self.rescale = built_at != openplugin::dri::goodlookindri::hardware::device_scale();
+        if self.rescale { self.damage.add_all() } else { self.damage.clear() }
         frame
     }
 
@@ -1483,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_built_at_another_scale_asks_for_one_more() {
+    fn a_still_frame_at_another_scale_is_repainted_once() {
         let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = Arc::new(Shared::default());
         feed(&shared, 700, 1.4);
@@ -1509,15 +1514,49 @@ mod tests {
         let _ = e.render(1.0);
         let _ = e.render(2.0);
         e.tick(dt);
-        assert!(e.damage().is_none_or(|d| !d.is_empty()), "a frame built at another scale must be repainted");
-        assert_eq!(e.render(2.0).pixels, want.as_slice(), "second frame at 2.0 differs from a fresh window");
-        let mut other = history::HistoryWindow::new(shared.clone());
-        other.tick(dt);
-        let _ = other.render(1.0);
+        assert!(e.damage().is_some_and(|d| !d.is_empty()), "a frame built at another scale must be repainted");
+        assert_eq!(e.render(2.0).pixels, want.as_slice(), "the repaint differs from a fresh window's second render");
+    }
+
+    #[test]
+    fn page_stops_asking_when_rendered_in_turn_with_the_popout() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+        }
+        let mut pop = history::HistoryWindow::new(shared.clone());
+        pop.tick(dt);
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
         let _ = e.render(2.0);
-        e.tick(dt);
-        assert!(e.damage().is_none_or(|d| !d.is_empty()), "a frame after the other window's scale must be repainted");
-        assert_eq!(e.render(2.0).pixels, want.as_slice(), "frame after the other window differs from a fresh window");
+        let _ = pop.render(1.0);
+        let (mut frames, mut last) = (0, Vec::new());
+        for _ in 0..20 {
+            e.tick(dt);
+            pop.tick(dt);
+            if e.damage().is_some_and(|d| !d.is_empty()) {
+                frames += 1;
+                last = e.render(2.0).pixels.to_vec();
+            }
+            if pop.damage().is_some_and(|d| !d.is_empty()) {
+                let _ = pop.render(1.0);
+            }
+        }
+        assert!(frames <= 3, "the page kept asking for {frames} frames");
+        let mut fresh = editor(4);
+        fresh.bind(Some(shared.clone() as EditorState));
+        fresh.tick(dt);
+        fresh.damage.add_all();
+        let _ = fresh.render(2.0);
+        let want = fresh.render(2.0).pixels.to_vec();
+        assert_eq!(last, want, "the page's last picture is not right");
     }
 
     #[test]
