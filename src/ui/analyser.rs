@@ -88,6 +88,9 @@ pub struct Spectrum {
     tw: Vec<Vec<(f32, f32)>>,
     edges: Vec<(usize, usize)>,
     edges_at: f32,
+    levels: Vec<f32>,
+    last: Vec<f32>,
+    last_valid: bool,
     re: Vec<f32>,
     im: Vec<f32>,
     smooth: f32,
@@ -100,7 +103,7 @@ impl Spectrum {
     pub fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
         let size = size.next_power_of_two();
         let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
-        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, tw: twiddles(size), edges: vec![(0, 0); bands], edges_at: f32::NAN, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
+        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, tw: twiddles(size), edges: vec![(0, 0); bands], edges_at: f32::NAN, levels: vec![SPECTRUM_FLOOR; bands], last: vec![0.0; size], last_valid: false, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
     }
 
     /// No peak hold: every update reads the newest window as it is (for comparing two spectra).
@@ -133,31 +136,41 @@ impl Spectrum {
             self.re[i] = s * self.window[i];
             self.im[i] = 0.0;
         }
-        fft_table(&mut self.re, &mut self.im, &self.tw);
-        // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5).
-        let norm = 16.0 / (size as f32 * size as f32);
-        let half = size / 2;
-        let bin_hz = sample_rate / size as f32;
         let fall = self.decay_db_s * dt.max(0.0);
-        if self.edges_at.is_nan() || self.edges_at.to_bits() != sample_rate.to_bits() {
-            let n = self.db.len().max(2) - 1;
-            let ratio = self.hi / self.lo;
-            let width = 2f32.powf(0.5 / self.smooth);
-            for (b, edge) in self.edges.iter_mut().enumerate() {
-                let f = self.lo * ratio.powf(b as f32 / n as f32);
-                let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
-                *edge = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+        let same = self.last_valid
+            && !self.edges_at.is_nan()
+            && self.edges_at.to_bits() == sample_rate.to_bits()
+            && self.last.iter().zip(&self.re).all(|(a, b)| a.to_bits() == b.to_bits());
+        if !same {
+            self.last.copy_from_slice(&self.re);
+            self.last_valid = true;
+            fft_table(&mut self.re, &mut self.im, &self.tw);
+            // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5).
+            let norm = 16.0 / (size as f32 * size as f32);
+            let half = size / 2;
+            let bin_hz = sample_rate / size as f32;
+            if self.edges_at.is_nan() || self.edges_at.to_bits() != sample_rate.to_bits() {
+                let n = self.db.len().max(2) - 1;
+                let ratio = self.hi / self.lo;
+                let width = 2f32.powf(0.5 / self.smooth);
+                for (b, edge) in self.edges.iter_mut().enumerate() {
+                    let f = self.lo * ratio.powf(b as f32 / n as f32);
+                    let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
+                    *edge = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+                }
+                self.edges_at = sample_rate;
             }
-            self.edges_at = sample_rate;
+            for (b, &(lo, hi)) in self.edges.iter().enumerate() {
+                let mut p = 0.0f32;
+                for k in lo..=hi.max(lo) {
+                    p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+                }
+                self.levels[b] = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
+            }
         }
-        for (b, &(lo, hi)) in self.edges.iter().enumerate() {
-            let mut p = 0.0f32;
-            for k in lo..=hi.max(lo) {
-                p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
-            }
-            let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
-            let old = self.db[b];
-            self.db[b] = if level >= old { level } else { (old - fall).max(level) };
+        for (db, &level) in self.db.iter_mut().zip(&self.levels) {
+            let old = *db;
+            *db = if level >= old { level } else { (old - fall).max(level) };
         }
     }
 
@@ -195,5 +208,74 @@ mod tests {
             assert!(a_re.iter().zip(&b_re).all(|(x, y)| x.to_bits() == y.to_bits()));
             assert!(a_im.iter().zip(&b_im).all(|(x, y)| x.to_bits() == y.to_bits()));
         }
+    }
+
+    fn plain_update(s: &mut Spectrum, left: &[f32], right: Option<&[f32]>, sample_rate: f32, dt: f32) {
+        let size = s.re.len();
+        let take = left.len().min(size);
+        let off = left.len() - take;
+        for i in 0..size {
+            let x = if i < size - take {
+                0.0
+            } else {
+                let j = off + i - (size - take);
+                match right {
+                    Some(r) => 0.5 * (left[j] + r.get(j).copied().unwrap_or(0.0)),
+                    None => left[j],
+                }
+            };
+            s.re[i] = x * s.window[i];
+            s.im[i] = 0.0;
+        }
+        fft(&mut s.re, &mut s.im);
+        let norm = 16.0 / (size as f32 * size as f32);
+        let half = size / 2;
+        let bin_hz = sample_rate / size as f32;
+        let fall = s.decay_db_s * dt.max(0.0);
+        for b in 0..s.db.len() {
+            let f = s.freq(b);
+            let width = 2f32.powf(0.5 / s.smooth);
+            let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
+            let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+            let mut p = 0.0f32;
+            for k in lo..=hi.max(lo) {
+                p = p.max(s.re[k] * s.re[k] + s.im[k] * s.im[k]);
+            }
+            let level = (10.0 * (p * norm).max(1e-14).log10()).max(SPECTRUM_FLOOR);
+            let old = s.db[b];
+            s.db[b] = if level >= old { level } else { (old - fall).max(level) };
+        }
+    }
+
+    #[test]
+    fn cached_update_matches_plain_update_bit_for_bit() {
+        let sr = 48_000.0;
+        let dt = 1.0 / 30.0;
+        let mut opt = Spectrum::new(256, 24, 20.0, 20_000.0);
+        let mut plain = Spectrum::new(256, 24, 20.0, 20_000.0);
+        let a: Vec<f32> = (0..256).map(|i| (2.0 * PI * 1000.0 * i as f32 / sr).sin()).collect();
+        let b: Vec<f32> = (0..256).map(|i| (2.0 * PI * 3000.0 * i as f32 / sr).sin()).collect();
+        let steps: &[(Option<&[f32]>, f32, f32)] = &[
+            (Some(a.as_slice()), sr, 0.0),
+            (Some(a.as_slice()), sr, dt),
+            (Some(a.as_slice()), sr, dt),
+            (Some(b.as_slice()), sr, dt),
+            (Some(b.as_slice()), 44_100.0, dt),
+            (Some(b.as_slice()), 44_100.0, dt),
+            (Some(b.as_slice()), sr, dt),
+            (None, sr, dt),
+            (None, sr, dt),
+        ];
+        for &(left, rate, step) in steps {
+            let input = left.unwrap_or_default();
+            opt.update(input, None, rate, step);
+            plain_update(&mut plain, input, None, rate, step);
+            assert!(opt.db.iter().zip(&plain.db).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        opt.clear();
+        plain.clear();
+        opt.update(&a, None, sr, dt);
+        plain_update(&mut plain, &a, None, sr, dt);
+        assert!(opt.db.iter().zip(&plain.db).all(|(x, y)| x.to_bits() == y.to_bits()));
     }
 }
