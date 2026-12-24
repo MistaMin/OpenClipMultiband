@@ -244,7 +244,7 @@ mod delay_tests {
         assert!(!steady(1.0, 2.0, 0.5));
         // A nonzero step that rounds away must count as steady.
         assert!(steady(1.0, 1.0 + f32::EPSILON, 0.5));
-        let smooth = 1.0 - (-1.0 / (0.005 * 48_000.0)).exp();
+        let smooth: f32 = 1.0 - (-1.0 / (0.005 * 48_000.0)).exp();
         let (mut cur, target) = (0.0f32, 1.0f32);
         let mut steps = 0;
         while !steady(cur, target, smooth) {
