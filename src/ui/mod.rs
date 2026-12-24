@@ -303,8 +303,8 @@ pub struct ClipEditor {
     keys_active: bool,
     canvas: SceneCanvas,
     damage: DamageTracker,
-    /// Built at another window's scale: repaint once at our own.
-    rescale: bool,
+    /// The scale asked for when another one was found while painting, and what the canvas made of it.
+    own_scale: (f32, f32),
     /// The open Algorithm or Anti-Alias list.
     popover: Option<kit::Popover>,
     /// The history is open in a window of its own.
@@ -352,7 +352,7 @@ impl ClipEditor {
             keys_active: true,
             canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
             damage: DamageTracker::new(),
-            rescale: false,
+            own_scale: (0.0, 0.0),
             popover: None,
             popped: false,
             hist_scale: [0.0; HIST_LANES],
@@ -989,15 +989,19 @@ impl Editor for ClipEditor {
         }
         let mut layer = Scene::new();
         self.paint_layer(&mut layer);
-        if self.rescale { openplugin::dri::goodlookindri::hardware::set_device_scale(scale); }
-        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
+        if self.own_scale.0 == scale { openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1); }
         let mut live = Scene::new();
         self.paint_live(&mut live);
         let damage = self.damage.pending();
+        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        // Built at another window's scale: paint once more, this time at our own.
-        self.rescale = built_at != openplugin::dri::goodlookindri::hardware::device_scale();
-        if self.rescale { self.damage.add_all() } else { self.damage.clear() }
+        // Built at another scale: from the next frame on at our own.
+        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() {
+            self.own_scale = (scale, openplugin::dri::goodlookindri::hardware::device_scale());
+            self.damage.add_all();
+        } else {
+            self.damage.clear();
+        }
         frame
     }
 
@@ -1557,6 +1561,52 @@ mod tests {
         let _ = fresh.render(2.0);
         let want = fresh.render(2.0).pixels.to_vec();
         assert_eq!(last, want, "the page's last picture is not right");
+    }
+
+    #[test]
+    fn page_frames_match_a_window_drawn_alone_while_history_moves() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        let mut alone = editor(4);
+        alone.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+            alone.tick(dt);
+        }
+        let mut pop = history::HistoryWindow::new(shared.clone());
+        pop.tick(dt);
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let _ = e.render(2.0);
+        let _ = alone.render(2.0);
+        let _ = pop.render(1.0);
+        for round in 0..20 {
+            for j in 0..7 {
+                let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+                for (lane, c) in col.iter_mut().enumerate() {
+                    let a = (0.5 + 0.4 * ((round * 7 + j + 17 * lane) as f32 * 0.13).sin()).abs();
+                    let o = a.min(0.7);
+                    *c = [-a, a, -o, o];
+                }
+                shared.push_history(&col);
+            }
+            e.tick(dt);
+            alone.tick(dt);
+            pop.tick(dt);
+            assert!(e.damage().is_some_and(|d| !d.is_empty()), "the page must ask after new history in round {round}");
+            let got = e.render(2.0).pixels.to_vec();
+            let want = alone.render(2.0).pixels.to_vec();
+            assert_eq!(got, want, "page picture in round {round} differs from the window drawn alone");
+            if pop.damage().is_some_and(|d| !d.is_empty()) {
+                let _ = pop.render(1.0);
+            }
+        }
     }
 
     #[test]
