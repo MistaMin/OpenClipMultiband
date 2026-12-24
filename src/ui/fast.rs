@@ -369,9 +369,213 @@ fn fill_rect(fb: &mut Framebuffer, clips: &[Clip], rect: Rect, top: Color, botto
     if !(safe(x) && safe(y) && safe(w) && safe(h) && safe(x + w) && safe(y + h) && clips_safe(clips)) {
         return false;
     }
+    if top == bottom && fill_solid_rect(fb, clips, x, y, w, h, top) {
+        return true;
+    }
     let fill = Fill::grad(top, bottom, vertical, x, y, w, h);
     let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
     draw_convex(fb, clips, [x, y, x + w, y + h], |px, py| sd_round(px, py, cx, cy, hx, hy, 0.0), Some(Clip { cx, cy, hx, hy, r: 0.0 }), &fill);
+    true
+}
+
+/// A solid rectangle: the columns and rows whose coverage can be nonzero are found once, the
+/// fully covered inside is filled in runs and only the partly covered edge pixels are blended.
+/// Returns false when clips do not cover the whole area with full coverage; the general path
+/// handles those.
+fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32, h: f32, color: Color) -> bool {
+    let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+    let (x0, y0, x1, y1) = if clips.is_empty() {
+        let lo = |v: f32| ((v as i64) - 1).max(0) as usize;
+        let hi = |v: f32| ((v.ceil() as i64) + 1).max(0) as usize;
+        (lo(x), lo(y), hi(x + w).min(fb.width), hi(y + h).min(fb.height))
+    } else {
+        area(clips, [x, y, x + w, y + h], fb.width, fb.height)
+    };
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let qx = |col: usize| ((col as f32 + 0.5) - cx).abs() - hx;
+    let qy = |row: usize| ((row as f32 + 0.5) - cy).abs() - hy;
+    let cov = |q: f32| (0.5 - q).clamp(0.0, 1.0);
+    let dist = |qx: f32, qy: f32| {
+        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0)
+    };
+    // Exact integer extents have exact zero-coverage neighbours and fully covered columns/rows.
+    let xi = x as i64;
+    let wi = w as i64;
+    let yi = y as i64;
+    let hi = h as i64;
+    let (mut pa, mut pb) = (x0, x1);
+    let (fa, fb_col);
+    if w >= 0.0 && xi as f32 == x && wi as f32 == w {
+        let a = xi.clamp(0, fb.width as i64) as usize;
+        let b = (xi + wi).clamp(0, fb.width as i64) as usize;
+        if a >= b {
+            return true;
+        }
+        pa = a;
+        pb = b;
+        fa = a;
+        fb_col = b;
+    } else {
+        // Skip a neighbour only when its coverage is exactly zero; the full ones are a range inside.
+        let mut ca;
+        loop {
+            if pa >= pb {
+                return true;
+            }
+            ca = cov(qx(pa));
+            if ca != 0.0 {
+                break;
+            }
+            pa += 1;
+        }
+        let mut cb;
+        loop {
+            if pb - 1 == pa {
+                cb = ca;
+                break;
+            }
+            cb = cov(qx(pb - 1));
+            if cb != 0.0 {
+                break;
+            }
+            pb -= 1;
+        }
+        let (mut a, mut b) = (pa, pb);
+        if ca < 1.0 {
+            a += 1;
+            while a < pb && cov(qx(a)) < 1.0 {
+                a += 1;
+            }
+        }
+        if cb < 1.0 {
+            b -= 1;
+            while b > a && cov(qx(b - 1)) < 1.0 {
+                b -= 1;
+            }
+        }
+        if a > b {
+            b = a;
+        }
+        fa = a;
+        fb_col = b;
+    }
+    let (mut qa, mut qb) = (y0, y1);
+    let (ra, rb);
+    let (mut qy_a, mut qy_b) = (0.0, 0.0);
+    if h >= 0.0 && yi as f32 == y && hi as f32 == h {
+        let a = yi.clamp(0, fb.height as i64) as usize;
+        let b = (yi + hi).clamp(0, fb.height as i64) as usize;
+        if a >= b {
+            return true;
+        }
+        qa = a;
+        qb = b;
+        ra = a;
+        rb = b;
+    } else {
+        loop {
+            if qa >= qb {
+                return true;
+            }
+            let q = qy(qa);
+            if q < 0.5 {
+                qy_a = q;
+                break;
+            }
+            qa += 1;
+        }
+        loop {
+            if qb - 1 == qa {
+                qy_b = qy_a;
+                break;
+            }
+            let q = qy(qb - 1);
+            if q < 0.5 {
+                qy_b = q;
+                break;
+            }
+            qb -= 1;
+        }
+        let (mut a, mut b) = (qa, qb);
+        if qy_a > -0.5 {
+            a += 1;
+            while a < qb && qy(a) > -0.5 {
+                a += 1;
+            }
+        }
+        if qy_b > -0.5 {
+            b -= 1;
+            while b > a && qy(b - 1) > -0.5 {
+                b -= 1;
+            }
+        }
+        if a > b {
+            b = a;
+        }
+        ra = a;
+        rb = b;
+    }
+    if !clips.is_empty() && !clips_cover(clips, pa, qa, pb, qb) {
+        return false;
+    }
+    let width = fb.width;
+    let edge = |line: &mut [u32], col: usize, qy: f32| {
+        let qx = ((col as f32 + 0.5) - cx).abs() - hx;
+        let c = cov(dist(qx, qy));
+        if c > 0.0 {
+            blend(&mut line[col], color, c);
+        }
+    };
+    let side = |line: &mut [u32], col: usize| {
+        let qx = ((col as f32 + 0.5) - cx).abs() - hx;
+        let c = cov(qx);
+        if c > 0.0 {
+            blend(&mut line[col], color, c);
+        }
+    };
+    for row in qa..ra {
+        let line = &mut fb.pixels[row * width..];
+        let qy = if row == qa { qy_a } else { qy(row) };
+        for col in pa..pb {
+            edge(line, col, qy);
+        }
+    }
+    if pa < fa || fb_col < pb {
+        for row in ra..rb {
+            let line = &mut fb.pixels[row * width..];
+            for col in pa..fa {
+                side(line, col);
+            }
+            solid(&mut line[fa..fb_col], color);
+            for col in fb_col..pb {
+                side(line, col);
+            }
+        }
+    } else {
+        for row in ra..rb {
+            solid(&mut fb.pixels[row * width + fa..row * width + fb_col], color);
+        }
+    }
+    for row in rb..qb {
+        let line = &mut fb.pixels[row * width..];
+        let qy = if row == qb - 1 { qy_b } else { qy(row) };
+        // Full-x columns on a partial row share one distance: qx <= -0.5 leaves only qy.
+        let mid = if fa < fb_col { cov(qy) } else { 0.0 };
+        for col in pa..fa {
+            edge(line, col, qy);
+        }
+        if mid > 0.0 {
+            for p in &mut line[fa..fb_col] {
+                blend(p, color, mid);
+            }
+        }
+        for col in fb_col..pb {
+            edge(line, col, qy);
+        }
+    }
     true
 }
 
@@ -840,6 +1044,94 @@ mod tests {
             let want = sdk.frame_damaged(scale, 9, |dl| dl.append(layer()), |dl| dl.append(live(5)), None).pixels.to_vec();
             let got = fast.frame_damaged(scale, 9, |dl| dl.append(layer()), |dl| dl.append(live(5)), None).pixels.to_vec();
             assert!(got == want, "resized scale {scale}");
+        }
+    }
+
+    #[test]
+    fn solid_fill_rect_matches_the_general_path() {
+        fn old_fill_rect(fb: &mut Framebuffer, clips: &[Clip], rect: Rect, top: Color, bottom: Color, vertical: bool, s: f32) -> bool {
+            let (x, y, w, h) = (rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+            if !(safe(x) && safe(y) && safe(w) && safe(h) && safe(x + w) && safe(y + h) && clips_safe(clips)) {
+                return false;
+            }
+            let fill = Fill::grad(top, bottom, vertical, x, y, w, h);
+            let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
+            draw_convex(fb, clips, [x, y, x + w, y + h], |px, py| sd_round(px, py, cx, cy, hx, hy, 0.0), Some(Clip { cx, cy, hx, hy, r: 0.0 }), &fill);
+            true
+        }
+        let (w, h) = (96usize, 72usize);
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let unit = |v: u32| (v >> 8) as f32 / (1u32 << 24) as f32;
+        let scales = [1.0f32, 1.25, 1.5, 2.0, 3.0];
+        for k in 0..4000 {
+            let s = scales[k % scales.len()];
+            let (rx, ry, rw, rh) = match k % 16 {
+                0 => (0.0, 0.0, 0.0, 0.0),
+                1 => (10.0, 10.0, 0.0, 20.0),
+                2 => (10.0, 10.0, 20.0, 0.0),
+                3 => (20.0, 20.0, -3.0, 10.0),
+                4 => (20.0, 20.0, 10.0, -3.0),
+                5 => (f32::NAN, 1.0, 2.0, 3.0),
+                6 => (1.0, f32::INFINITY, 2.0, 3.0),
+                7 => (-100.0, -100.0, 20.0, 20.0),
+                8 => (90.0, 60.0, 30.0, 30.0),
+                9 => (0.0, 0.0, w as f32 / s, h as f32 / s),
+                10 => (1.0 / s, 2.0 / s, 1.0 / s, 1.0 / s),
+                _ => {
+                    let mut x = (unit(next()) * 1.3 - 0.1) * (w as f32 / s);
+                    let mut y = (unit(next()) * 1.3 - 0.1) * (h as f32 / s);
+                    let mut rw = (unit(next()) * 0.8 - 0.05) * (w as f32 / s);
+                    let mut rh = (unit(next()) * 0.8 - 0.05) * (h as f32 / s);
+                    // Mix exact integer extents in with the fractional ones, as the columns are at 1x/2x.
+                    if k % 4 == 0 {
+                        x = x.round();
+                        rw = rw.round();
+                    }
+                    if k % 4 == 1 {
+                        y = y.round();
+                        rh = rh.round();
+                    }
+                    if k % 8 == 2 {
+                        x = x.round();
+                        rw = rw.round();
+                        y = y.round();
+                        rh = rh.round();
+                    }
+                    let _ = (&mut x, &mut y, &mut rw, &mut rh);
+                    (x, y, rw, rh)
+                }
+            };
+            let rect = Rect::new(rx, ry, rw, rh);
+            let alpha: u32 = match k % 8 {
+                0 => 0,
+                1 => 255,
+                _ => next() % 256,
+            };
+            let color = Color((alpha << 24) | (next() & 0x00ff_ffff));
+            let bottom = if k % 23 == 0 { Color((alpha << 24) | ((color.0 ^ 0x0000_ff00) & 0x00ff_ffff)) } else { color };
+            let clips: Vec<Clip> = match k % 5 {
+                0 => Vec::new(),
+                1 => vec![make_clip(Rect::new(0.0, 0.0, w as f32 / s, h as f32 / s), 0.0, s)],
+                2 => vec![make_clip(Rect::new(4.0, 4.0, 50.0, 40.0), 8.0, s)],
+                3 => vec![make_clip(Rect::new(-5.0, 10.0, 40.0, 60.0), 3.0, s), make_clip(Rect::new(20.0, -4.0, 60.0, 50.0), 0.0, s)],
+                _ => vec![make_clip(Rect::new(10.0, 10.0, 60.0, 40.0), (next() % 16) as f32, s)],
+            };
+            let mut old_fb = Framebuffer::new(w, h);
+            let mut new_fb = Framebuffer::new(w, h);
+            let mut px = 0x1020_3040u32;
+            for p in old_fb.pixels.iter_mut() {
+                px = px.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *p = px & 0x00ff_ffff;
+            }
+            new_fb.pixels.copy_from_slice(&old_fb.pixels);
+            let old_ok = old_fill_rect(&mut old_fb, &clips, rect, color, bottom, false, s);
+            let new_ok = fill_rect(&mut new_fb, &clips, rect, color, bottom, false, s);
+            assert_eq!(old_ok, new_ok, "case {k} scale {s} return");
+            assert!(old_fb.pixels == new_fb.pixels, "case {k} scale {s} rect {rect:?} differs");
         }
     }
 }
