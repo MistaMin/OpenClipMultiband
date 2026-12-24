@@ -212,7 +212,6 @@ pub fn settle_scales(scales: &mut [f32; HIST_LANES], targets: &[f32; HIST_LANES]
 /// The history in `r`: per lane the original (red where it was clipped off) and the result, the
 /// lane's ceiling and its name, each lane drawn to `scales`. Shared by the editor and the pop-out.
 pub fn paint_history(s: &mut Scene, t: &Theme, r: R, cols: &[HistCol], values: &[f32], scales: &[f32; HIST_LANES]) {
-    kit::plot(s, t, r);
     let n = active_bands_of(values);
     let right = r.0 + r.2 - 2.0;
     let m = cols.len().min((r.2 - 4.0).max(0.0) as usize);
@@ -756,6 +755,7 @@ impl ClipEditor {
         for cell in &self.cells {
             kit::paint_static(s, t, cell);
         }
+        kit::plot(s, t, HIST_RECT);
     }
 
     /// The curve view and the sine through it: what the algorithm and its settings draw.
@@ -1405,6 +1405,34 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The page's layer key includes the theme, so after a theme change it matches a new page.
+    #[test]
+    fn theme_change_repaints_page_like_a_fresh_one() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = load_theme();
+        store_theme(ThemeId::Light);
+        let shared_old = Arc::new(Shared::default());
+        feed(&shared_old, 700, 1.4);
+        let shared_fresh = Arc::new(Shared::default());
+        feed(&shared_fresh, 700, 1.4);
+        let mut e = editor(4);
+        e.bind(Some(shared_old as EditorState));
+        e.tick(1.0 / 30.0);
+        let _ = e.render(1.0);
+        e.mouse_down(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0, 1);
+        e.mouse_up(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0);
+        e.tick(1.0 / 30.0);
+        let got = e.render(1.0).pixels.to_vec();
+        let mut fresh = editor(4);
+        fresh.bind(Some(shared_fresh as EditorState));
+        fresh.tick(1.0 / 30.0);
+        fresh.tick(1.0 / 30.0);
+        let want = fresh.render(1.0).pixels.to_vec();
+        store_theme(old);
+        let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "{diff} pixels differ from a freshly made page after a theme change");
     }
 
     #[test]
