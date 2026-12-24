@@ -893,7 +893,7 @@ pub fn dashed(s: &mut Scene, points: &[Point], on: f32, off: f32, c: C, width: f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::history::SCALE_LOCK;
+    use crate::ui::SCALE_LOCK;
     use goodlookindri_shell::raster::Framebuffer;
 
     /// Correctness gate (plugin-gui-performance): column fill matches fill_poly (mean channel

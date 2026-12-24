@@ -27,6 +27,10 @@ mod popx11;
 pub mod raster;
 pub mod theme;
 
+/// Tests that render or set the device scale share one lock: the scale is process-wide.
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::sync::Arc;
 
 use openplugin::core::editor::{AccessAction, AccessNode, AccessRange, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip};

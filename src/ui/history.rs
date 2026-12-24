@@ -13,10 +13,6 @@ use super::theme::{load_theme, theme, ThemeId};
 use super::{lane_targets, paint_history, settle_scales, HISTORY_COLS};
 use crate::shared::{HistCol, Shared, HIST_LANES};
 
-/// Tests that render or set the device scale share one lock: the scale is process-wide.
-#[cfg(test)]
-pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn bits_eq(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
@@ -77,10 +73,12 @@ impl Editor for HistoryWindow {
         let values = self.shared.params();
         let mut scales = self.scales;
         settle_scales(&mut scales, &lane_targets(&cols, &values), dt);
+        let theme = load_theme();
         // Damage only when the theme, columns, parameters or settled scales changed bits.
-        if load_theme() != self.theme || !cols_eq(&cols, &self.cols) || !bits_eq(&values, &self.values) || !bits_eq(&scales, &self.scales) {
+        if theme != self.theme || !cols_eq(&cols, &self.cols) || !bits_eq(&values, &self.values) || !bits_eq(&scales, &self.scales) {
             self.damage.add_all();
             (self.cols, self.values, self.scales) = (cols, values, scales);
+            self.theme = theme;
         }
     }
 
@@ -92,9 +90,7 @@ impl Editor for HistoryWindow {
         if self.own_scale.0 == scale {
             openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1);
         }
-        let id = load_theme();
-        self.theme = id;
-        let t = theme(id);
+        let t = theme(load_theme());
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
         layer.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg, t.bg, true);
@@ -103,10 +99,20 @@ impl Editor for HistoryWindow {
         let damage = self.damage.pending();
         let key = (u64::from(self.size.0) << 32) | u64::from(self.size.1);
         let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
-        let frame = self.canvas.frame_damaged(scale, key, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        let mut own = built_at;
+        let frame = self.canvas.frame_damaged(
+            scale,
+            key,
+            |dl| dl.append(layer),
+            |dl| {
+                own = openplugin::dri::goodlookindri::hardware::device_scale();
+                dl.append(live)
+            },
+            damage,
+        );
         // Built at another scale: from the next frame on at our own.
-        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() {
-            self.own_scale = (scale, openplugin::dri::goodlookindri::hardware::device_scale());
+        if built_at != own {
+            self.own_scale = (scale, own);
             self.damage.add_all();
         } else {
             self.damage.clear();
@@ -119,6 +125,7 @@ impl Editor for HistoryWindow {
 mod tests {
     use super::*;
     use crate::ui::theme::store_theme;
+    use crate::ui::SCALE_LOCK;
     use openplugin::core::{EditorHost, EditorState};
 
     fn asks(e: &mut impl Editor) -> bool {
@@ -217,6 +224,60 @@ mod tests {
             f.pixels.to_vec()
         };
         assert_eq!(got, want, "a theme change must draw what an always-marked window draws");
+    }
+
+    /// A render before the next tick must not note the new theme: the tick still marks it.
+    #[test]
+    fn theme_change_render_before_tick_still_marks_on_tick() {
+        struct Restore(ThemeId);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                store_theme(self.0);
+            }
+        }
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = load_theme();
+        let _restore = Restore(old);
+        store_theme(old);
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let mut w = window_with_history();
+        let mut marked = window_with_history();
+        {
+            let f = w.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+        }
+        marked.damage.add_all();
+        {
+            let f = marked.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+        }
+        w.damage.clear();
+        store_theme(old.next());
+        // The host renders before the next tick: nothing is marked, so the old picture stays.
+        {
+            let f = w.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+        }
+        marked.damage.add_all();
+        {
+            let f = marked.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+        }
+        w.tick(1.0 / 30.0);
+        assert!(asks(&mut w), "the tick after a theme change must ask for a frame");
+        marked.tick(1.0 / 30.0);
+        let got = {
+            let f = w.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+            f.pixels.to_vec()
+        };
+        marked.damage.add_all();
+        let want = {
+            let f = marked.render(1.0);
+            assert!(!f.pixels.is_empty(), "no frame was drawn");
+            f.pixels.to_vec()
+        };
+        assert_eq!(got, want, "the tick must draw what an always-marked window draws");
     }
 
     /// A frame after a scale change is a whole frame, equal to a fresh window's picture.
