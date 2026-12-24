@@ -823,6 +823,7 @@ mod tests {
 
     #[test]
     fn canvas_matches_the_sdk_frame_for_frame() {
+        let _guard = crate::ui::SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let damage = [DamageRect::new(0.0, 0.0, 80.0, 90.0), DamageRect::new(100.0, 60.0, 70.0, 60.0)];
         let frames: [(u32, Option<&[DamageRect]>); 5] =
             [(0, None), (1, Some(&damage[..])), (2, Some(&[][..])), (3, None), (4, Some(&damage[..]))];

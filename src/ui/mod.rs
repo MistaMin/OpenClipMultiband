@@ -28,6 +28,10 @@ mod popx11;
 pub mod raster;
 pub mod theme;
 
+/// Tests that render or set the device scale share one lock: the scale is process-wide.
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::sync::Arc;
 
 use openplugin::core::editor::{AccessAction, AccessNode, AccessRange, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip};
@@ -1070,9 +1074,6 @@ impl Editor for ClipEditor {
 mod tests {
     use super::*;
 
-    /// `render` sets the process-wide device scale; serialise the tests that render.
-    static RENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn editor(bands: usize) -> ClipEditor {
         let mut e = ClipEditor::new(EditorHost::detached());
         e.param_changed(P_BAND_COUNT, (bands - 1) as f32);
@@ -1309,7 +1310,7 @@ mod tests {
     /// in the same state, bit for bit.
     #[test]
     fn cached_layer_frames_match_a_fresh_editor() {
-        let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[derive(Clone, Copy)]
         enum Step {
             Value(usize, f32),
