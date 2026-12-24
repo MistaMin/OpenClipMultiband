@@ -10,6 +10,11 @@ fn scaled(c: f64, p: Pt) -> Pt {
     Pt { f: c * p.f, big_f: c * c * p.big_f, df: p.df }
 }
 
+/// `scaled` with `c * c` kept from the settings bits it came from.
+fn scaled_c2(c: f64, c2: f64, p: Pt) -> Pt {
+    Pt { f: c * p.f, big_f: c2 * p.big_f, df: p.df }
+}
+
 // ---------------------------------------------------------------------- Honey (exponential knee)
 
 /// Exponential knee from the DSP wiki, blended toward a parabolic knee by Character.
@@ -519,6 +524,32 @@ impl Shaper for Ferro {
     }
 }
 
+/// Constants of `soft_knee` for one Shape bit pattern.
+#[derive(Default)]
+struct SoftKnee {
+    t: f64,
+    w: f64,
+    w2: f64,
+    half_t2: f64,
+}
+
+impl SoftKnee {
+    fn new(shape: f64) -> Self {
+        let t = knee_start(shape);
+        let w = 1.0 - t;
+        Self { t, w, w2: w * w, half_t2: 0.5 * t * t }
+    }
+    /// `soft_knee(u, t)` with the constants kept; same bits.
+    fn at(&self, u: f64) -> Pt {
+        let a = u.abs();
+        if a <= self.t {
+            return Pt { f: u, big_f: 0.5 * u * u, df: 1.0 };
+        }
+        let k = soft_core((a - self.t) / self.w, 1.0);
+        Pt { f: u.signum() * (self.t + self.w * k.f), big_f: self.half_t2 + self.t * (a - self.t) + self.w2 * k.big_f, df: k.df }
+    }
+}
+
 /// Soft saturator with overload recovery and an output slew limit, rising towards the ceiling.
 /// Shape softens it (as Magnet); Character speeds recovery (30 to 2 ms) and raises the slew limit
 /// (8 to 80 kHz).
@@ -527,13 +558,49 @@ pub struct Rail {
     rate: f64,
     /// Per channel: overload envelope, previous output.
     st: [[f64; 2]; 2],
+    /// Constants of `pre`, `curve` and `post` for the exact rate and settings bits they were made from.
+    held: RailHeld,
+}
+
+/// Constants of Volt's stages and curve for one set of `[rate, c, shape, character]` bits.
+#[derive(Default)]
+struct RailHeld {
+    key: [u64; 4],
+    c: f64,
+    c2: f64,
+    release: f64,
+    slew: f64,
+    knee: SoftKnee,
+}
+
+impl RailHeld {
+    fn new(rate: f64, c: f64, shape: f64, character: f64) -> Self {
+        let release = (-1.0 / (rate * (0.03 - 0.028 * character))).exp();
+        let slew = 2.0 * std::f64::consts::PI * (8_000.0 + 72_000.0 * character) / rate * c;
+        Self { key: [rate.to_bits(), c.to_bits(), shape.to_bits(), character.to_bits()], c, c2: c * c, release, slew, knee: SoftKnee::new(shape) }
+    }
 }
 
 impl Default for Rail {
     fn default() -> Self {
-        let mut s = Self { g: Glide::new([1.0, 0.65, 0.6]), rate: 48_000.0, st: [[0.0; 2]; 2] };
+        let mut s = Self {
+            g: Glide::new([1.0, 0.65, 0.6]),
+            rate: 48_000.0,
+            st: [[0.0; 2]; 2],
+            held: RailHeld { key: [u64::MAX; 4], ..Default::default() },
+        };
         s.set_rate(48_000.0);
         s
+    }
+}
+
+impl Rail {
+    fn sync(&mut self) {
+        let [c, shape, character] = self.g.cur;
+        let key = [self.rate.to_bits(), c.to_bits(), shape.to_bits(), character.to_bits()];
+        if self.held.key != key {
+            self.held = RailHeld::new(self.rate, c, shape, character);
+        }
     }
 }
 
@@ -548,9 +615,11 @@ impl Shaper for Rail {
         self.rate = rate;
         self.g.set_rate(rate, [5.0; 3]);
         self.st = [[0.0; 2]; 2];
+        self.sync();
     }
     fn set(&mut self, c: f64, s: f64, ch: f64) {
         self.g.set(c, s, ch);
+        self.sync();
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
@@ -559,9 +628,10 @@ impl Shaper for Rail {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        let [c, _, character] = self.g.cur;
-        let release = (-1.0 / (self.rate * (0.03 - 0.028 * character))).exp();
+        if self.g.tick() {
+            self.sync();
+        }
+        let (c, release) = (self.held.c, self.held.release);
         let mut out = [0.0; 2];
         for (ch, (st, x)) in self.st.iter_mut().zip(x).enumerate() {
             let excess = (x.abs() / c - 1.0).clamp(0.0, 10_000.0);
@@ -571,12 +641,11 @@ impl Shaper for Rail {
         out
     }
     fn curve(&self, x: f64) -> Pt {
-        let [c, shape, _] = self.g.cur;
-        scaled(c, soft_knee(x / c, knee_start(shape)))
+        let h = &self.held;
+        scaled_c2(h.c, h.c2, h.knee.at(x / h.c))
     }
     fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
-        let [c, _, character] = self.g.cur;
-        let slew = 2.0 * std::f64::consts::PI * (8_000.0 + 72_000.0 * character) / self.rate * c;
+        let (c, slew) = (self.held.c, self.held.slew);
         let mut out = [0.0; 2];
         for (ch, (st, y)) in self.st.iter_mut().zip(y).enumerate() {
             st[1] = ftz((st[1] + (y - st[1]).clamp(-slew, slew)).clamp(-c, c));
@@ -625,6 +694,28 @@ mod tests {
             let _ = s.pre([0.0, 0.0]);
             let p = s.curve(1e-4);
             assert!((p.f - 1e-4).abs() < 1e-9 && (p.df - 1.0).abs() < 1e-6, "{}: {p:?}", s.name());
+        }
+    }
+
+    #[test]
+    fn held_constants_match_the_plain_volt_curve_bit_for_bit() {
+        let bits = |p: Pt| (p.f.to_bits(), p.big_f.to_bits(), p.df.to_bits());
+        let mut volt = Rail::default();
+        for (c, shape, ch) in [(0.7, 0.0, 0.0), (0.35, 0.37, 0.81), (1.0, 1.0, 1.0), (0.01, 0.2, 0.5)] {
+            volt.set_rate(48_000.0);
+            volt.set(c, shape, ch);
+            let _ = volt.pre([0.0, 0.0]);
+            volt.set(c * 0.8, 1.0 - shape, 1.0 - ch);
+            for step in 0..400 {
+                let _ = volt.pre([0.0, 0.0]);
+                let [vc, vs, vch] = volt.g.cur;
+                assert_eq!(volt.held.release.to_bits(), (-1.0 / (volt.rate * (0.03 - 0.028 * vch))).exp().to_bits());
+                assert_eq!(volt.held.slew.to_bits(), (2.0 * std::f64::consts::PI * (8_000.0 + 72_000.0 * vch) / volt.rate * vc).to_bits());
+                for i in -25..=25 {
+                    let u = i as f64 * 0.1;
+                    assert_eq!(bits(volt.curve(u)), bits(scaled(vc, soft_knee(u / vc, knee_start(vs)))), "Volt at {u} step {step}");
+                }
+            }
         }
     }
 }
