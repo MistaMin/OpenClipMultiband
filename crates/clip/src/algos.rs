@@ -140,8 +140,9 @@ impl Shaper for ExpKnee {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        self.sync();
+        if self.g.tick() {
+            self.sync();
+        }
         x
     }
     fn curve(&self, x: f64) -> Pt {
@@ -261,8 +262,9 @@ impl Shaper for Hard {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        self.sync();
+        if self.g.tick() {
+            self.sync();
+        }
         x
     }
     fn curve(&self, x: f64) -> Pt {
@@ -581,6 +583,7 @@ fn soft_core(u: f64, s: f64) -> Pt {
 
 /// Linear up to `t`, then `soft_core`'s algebraic knee rising towards 1 (the ceiling), slope 1 at
 /// the join. Shape moves `t`: the saturation starts later, the output stays nearer the ceiling.
+#[cfg(test)]
 fn soft_knee(u: f64, t: f64) -> Pt {
     let a = u.abs();
     if a <= t {
@@ -700,8 +703,9 @@ impl Shaper for Ferro {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        self.sync();
+        if self.g.tick() {
+            self.sync();
+        }
         let (k, one_k) = (self.held.k, self.held.one_k);
         let mut out = [0.0; 2];
         for (c, (st, x)) in self.st.iter_mut().zip(x).enumerate() {
@@ -804,8 +808,9 @@ impl Shaper for Rail {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        self.sync();
+        if self.g.tick() {
+            self.sync();
+        }
         let (c, release) = (self.held.c, self.held.release);
         let mut out = [0.0; 2];
         for (ch, (st, x)) in self.st.iter_mut().zip(x).enumerate() {
