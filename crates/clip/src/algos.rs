@@ -159,6 +159,7 @@ pub struct SmoothClip {
     hil: [f64; HILBERT.div_ceil(2)],
     /// Settings bits, and the knee start and recovery they give.
     held: ([u64; 3], f64, f64),
+    scale: f64,
 }
 
 impl Default for SmoothClip {
@@ -188,6 +189,7 @@ impl Default for SmoothClip {
             sum2: 0,
             hil,
             held: ([u64::MAX; 3], 0.0, 0.0),
+            scale: 1.0,
         };
         s.alloc(48_000.0);
         s.set_rate(48_000.0);
@@ -233,6 +235,7 @@ impl Shaper for SmoothClip {
         self.box2[..self.k].fill(q * k);
         self.sum1 = q * k;
         self.sum2 = self.sum1 * k;
+        self.scale = ONE * (self.k * self.k) as f64;
     }
     fn set(&mut self, c: f64, s: f64, ch: f64) {
         self.g.set(c, s, ch);
@@ -258,19 +261,34 @@ impl Shaper for SmoothClip {
         let (_, t, alpha) = self.held;
         let (k, m, w) = (self.k, self.mask, 2 * self.k - 1);
         let n = self.n;
-        self.x[0][n & m] = x[0];
-        self.x[1][n & m] = x[1];
+        let i = n & m;
+        self.x[0][i] = x[0];
+        self.x[1][i] = x[1];
 
         // Analytic envelope of x[n - H], the louder channel.
         let mut env2: f64 = 0.0;
-        for xs in &self.x {
-            let mid = xs[n.wrapping_sub(HILBERT) & m];
-            let mut h = 0.0;
+        let base = n.wrapping_sub(2 * HILBERT) & m;
+        if base + 2 * HILBERT <= m {
+            let len = 2 * HILBERT + 1;
+            let (w0, w1) = (&self.x[0][base..base + len], &self.x[1][base..base + len]);
+            let (mut h0, mut h1) = (0.0, 0.0);
             for (j, cj) in self.hil.iter().enumerate() {
-                let o = 2 * j + 1;
-                h += cj * (xs[n.wrapping_sub(HILBERT + o) & m] - xs[n.wrapping_sub(HILBERT - o) & m]);
+                let (p, q) = (HILBERT + 1 + 2 * j, HILBERT - 1 - 2 * j);
+                h0 += cj * (w0[q] - w0[p]);
+                h1 += cj * (w1[q] - w1[p]);
             }
-            env2 = env2.max(mid * mid + h * h);
+            env2 = env2.max(w0[HILBERT] * w0[HILBERT] + h0 * h0);
+            env2 = env2.max(w1[HILBERT] * w1[HILBERT] + h1 * h1);
+        } else {
+            for xs in &self.x {
+                let mid = xs[n.wrapping_sub(HILBERT) & m];
+                let mut h = 0.0;
+                for (j, cj) in self.hil.iter().enumerate() {
+                    let o = 2 * j + 1;
+                    h += cj * (xs[n.wrapping_sub(HILBERT + o) & m] - xs[n.wrapping_sub(HILBERT - o) & m]);
+                }
+                env2 = env2.max(mid * mid + h * h);
+            }
         }
         let g = if env2 > 1e-30 {
             let e = env2.sqrt();
@@ -304,7 +322,7 @@ impl Shaper for SmoothClip {
         self.sum2 = self.sum2 + self.sum1 - self.box2[self.bi];
         self.box2[self.bi] = self.sum1;
         self.bi = if self.bi + 1 == k { 0 } else { self.bi + 1 };
-        let s = self.sum2 as f64 / (ONE * (k * k) as f64);
+        let s = self.sum2 as f64 / self.scale;
         let d = self.latency();
         self.n = n + 1;
         [self.x[0][n.wrapping_sub(d) & m] * s, self.x[1][n.wrapping_sub(d) & m] * s]
