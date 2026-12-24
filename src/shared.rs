@@ -205,6 +205,11 @@ impl Shared {
         h.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
+    /// The ring write positions: history columns pushed, tap samples pushed.
+    pub fn ring_heads(&self) -> (usize, usize) {
+        (self.history.head.load(Ordering::Acquire), self.taps.head.load(Ordering::Acquire))
+    }
+
     /// The last `n` columns (at most `HIST_COLS`), oldest first; fewer before that many exist.
     pub fn read_history(&self, n: usize) -> Vec<HistCol> {
         let h = &self.history;
