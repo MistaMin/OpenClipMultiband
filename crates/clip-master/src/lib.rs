@@ -890,9 +890,7 @@ mod lanes_test {
                     left[at + 320] = -0.0;
                     right[at + 320] = 0.0;
                 }
-                for i in 0..64 {
-                    right[i] = left[i];
-                }
+                right[..64].copy_from_slice(&left[..64]);
                 let setup = || {
                     let mut e = Master::new();
                     e.prepare(rate, 512);
