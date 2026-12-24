@@ -5,10 +5,8 @@
 
 use std::f32::consts::PI;
 
-/// In-place radix-2 FFT of `re` + i`im` (length a power of two).
-pub fn fft(re: &mut [f32], im: &mut [f32]) {
+fn bit_reverse(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
-    debug_assert!(n.is_power_of_two() && im.len() == n);
     let mut j = 0;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -22,6 +20,13 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
             im.swap(i, j);
         }
     }
+}
+
+/// In-place radix-2 FFT of `re` + i`im` (length a power of two).
+pub fn fft(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    bit_reverse(re, im);
     let mut len = 2;
     while len <= n {
         let step = -2.0 * PI / len as f32;
@@ -40,6 +45,38 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+/// Sines and cosines of every pass of an `n`-point [`fft`], by the call the loop used in place.
+fn twiddles(n: usize) -> Vec<Vec<(f32, f32)>> {
+    (1..=n.trailing_zeros())
+        .map(|p| {
+            let len = 1usize << p;
+            let step = -2.0 * PI / len as f32;
+            (0..len / 2).map(|k| (step * k as f32).sin_cos()).collect()
+        })
+        .collect()
+}
+
+/// [`fft`] with its sines and cosines taken from `tw` instead of computed per butterfly.
+fn fft_table(re: &mut [f32], im: &mut [f32], tw: &[Vec<(f32, f32)>]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n && tw.len() >= n.trailing_zeros() as usize);
+    bit_reverse(re, im);
+    for t in &tw[..n.trailing_zeros() as usize] {
+        let half = t.len();
+        for start in (0..n).step_by(2 * half) {
+            let (ra, rb) = re[start..start + 2 * half].split_at_mut(half);
+            let (ia, ib) = im[start..start + 2 * half].split_at_mut(half);
+            for ((((ra, rb), ia), ib), &(s, c)) in ra.iter_mut().zip(rb).zip(ia).zip(ib).zip(t) {
+                let (tr, ti) = (*rb * c - *ib * s, *rb * s + *ib * c);
+                *rb = *ra - tr;
+                *ib = *ia - ti;
+                *ra += tr;
+                *ia += ti;
+            }
+        }
+    }
+}
+
 /// A spectrum on `bands` log-spaced frequencies from `lo` to `hi` Hz, in dB (a sine at full
 /// scale reads about 0 dB), smoothed over `1/smooth` octave and falling at `decay_db_s`.
 pub struct Spectrum {
@@ -48,6 +85,9 @@ pub struct Spectrum {
     /// Band levels in dB, low to high.
     pub db: Vec<f32>,
     window: Vec<f32>,
+    tw: Vec<Vec<(f32, f32)>>,
+    edges: Vec<(usize, usize)>,
+    edges_at: f32,
     re: Vec<f32>,
     im: Vec<f32>,
     smooth: f32,
@@ -60,7 +100,7 @@ impl Spectrum {
     pub fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
         let size = size.next_power_of_two();
         let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
-        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
+        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, tw: twiddles(size), edges: vec![(0, 0); bands], edges_at: f32::NAN, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
     }
 
     /// No peak hold: every update reads the newest window as it is (for comparing two spectra).
@@ -93,17 +133,24 @@ impl Spectrum {
             self.re[i] = s * self.window[i];
             self.im[i] = 0.0;
         }
-        fft(&mut self.re, &mut self.im);
+        fft_table(&mut self.re, &mut self.im, &self.tw);
         // Power per bin, scaled so a full-scale sine reads 0 dB (Hann has gain 0.5).
         let norm = 16.0 / (size as f32 * size as f32);
         let half = size / 2;
         let bin_hz = sample_rate / size as f32;
         let fall = self.decay_db_s * dt.max(0.0);
-        for b in 0..self.db.len() {
-            let f = self.freq(b);
+        if self.edges_at.is_nan() || self.edges_at.to_bits() != sample_rate.to_bits() {
+            let n = self.db.len().max(2) - 1;
+            let ratio = self.hi / self.lo;
             let width = 2f32.powf(0.5 / self.smooth);
-            let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
-            let (lo, hi) = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+            for (b, edge) in self.edges.iter_mut().enumerate() {
+                let f = self.lo * ratio.powf(b as f32 / n as f32);
+                let (lo, hi) = (((f / width) / bin_hz).floor() as usize, ((f * width) / bin_hz).ceil() as usize);
+                *edge = (lo.clamp(1, half - 1), hi.clamp(1, half - 1));
+            }
+            self.edges_at = sample_rate;
+        }
+        for (b, &(lo, hi)) in self.edges.iter().enumerate() {
             let mut p = 0.0f32;
             for k in lo..=hi.max(lo) {
                 p = p.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
@@ -134,5 +181,19 @@ mod tests {
         assert!(peak > -2.0 && peak < 1.0, "peak {peak} dB");
         let far = s.db[s.db.len() - 5];
         assert!(far < -60.0, "far band {far}");
+    }
+
+    #[test]
+    fn table_fft_matches_plain_fft_bit_for_bit() {
+        for size in [2usize, 16, 256, 4096] {
+            let re: Vec<f32> = (0..size).map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0).collect();
+            let im: Vec<f32> = (0..size).map(|i| ((i * 53 % 97) as f32 - 48.0) / 23.0).collect();
+            let (mut a_re, mut a_im) = (re.clone(), im.clone());
+            let (mut b_re, mut b_im) = (re, im);
+            fft(&mut a_re, &mut a_im);
+            fft_table(&mut b_re, &mut b_im, &twiddles(size));
+            assert!(a_re.iter().zip(&b_re).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert!(a_im.iter().zip(&b_im).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
     }
 }
