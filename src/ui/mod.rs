@@ -1038,6 +1038,10 @@ impl Editor for ClipEditor {
     }
 }
 
+/// Tests that change the process-wide theme or render share this lock.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,6 +1242,34 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// The page's layer key includes the theme, so after a theme change it matches a new page.
+    #[test]
+    fn theme_change_repaints_page_like_a_fresh_one() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = load_theme();
+        store_theme(ThemeId::Light);
+        let shared_old = Arc::new(Shared::default());
+        feed(&shared_old, 700, 1.4);
+        let shared_fresh = Arc::new(Shared::default());
+        feed(&shared_fresh, 700, 1.4);
+        let mut e = editor(4);
+        e.bind(Some(shared_old as EditorState));
+        e.tick(1.0 / 30.0);
+        let _ = e.render(1.0);
+        e.mouse_down(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0, 1);
+        e.mouse_up(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0);
+        e.tick(1.0 / 30.0);
+        let got = e.render(1.0).pixels.to_vec();
+        let mut fresh = editor(4);
+        fresh.bind(Some(shared_fresh as EditorState));
+        fresh.tick(1.0 / 30.0);
+        fresh.tick(1.0 / 30.0);
+        let want = fresh.render(1.0).pixels.to_vec();
+        store_theme(old);
+        let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "{diff} pixels differ from a freshly made page after a theme change");
+    }
+
     #[test]
     fn lane_zoom_rises_at_once_and_falls_slowly() {
         let mut scales = [0.0f32; HIST_LANES];
@@ -1277,6 +1309,7 @@ mod tests {
     #[test]
     #[ignore]
     fn frame_cost() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (bands, open) in [(4usize, false), (4, true), (6, true)] {
             let shared = Arc::new(Shared::default());
             let mut e = editor(bands);
@@ -1310,6 +1343,7 @@ mod tests {
     #[test]
     #[ignore]
     fn heavy_clipping_history() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use openplugin::prelude::Plugin;
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
@@ -1371,6 +1405,7 @@ mod tests {
     #[test]
     #[ignore]
     fn screenshots() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
         let scale: f32 = std::env::var("SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);

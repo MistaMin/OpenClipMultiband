@@ -71,8 +71,8 @@ impl Editor for HistoryWindow {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
         layer.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg, t.bg, true);
-        super::kit::plot(&mut layer, t, self.plot());
         let mut live = Scene::new();
+        super::kit::plot(&mut live, t, self.plot());
         paint_history(&mut live, t, self.plot(), &self.cols, &self.values, &self.scales);
         let damage = self.damage.pending();
         let key = (u64::from(self.size.0) << 32) | u64::from(self.size.1);
@@ -84,10 +84,75 @@ impl Editor for HistoryWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::super::theme::{load_theme, store_theme, theme, ThemeId};
     use super::*;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::ui::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct RestoreTheme(ThemeId);
+    impl Drop for RestoreTheme {
+        fn drop(&mut self) {
+            store_theme(self.0);
+        }
+    }
+
+    /// Baseline render: the plate is painted live, over the cached background.
+    fn render_live_plate(w: &mut HistoryWindow, scale: f32) -> Vec<u32> {
+        let t = theme(load_theme());
+        let (width, height) = (w.size.0 as f32, w.size.1 as f32);
+        let mut layer = Scene::new();
+        layer.fill_rect(Rect::new(0.0, 0.0, width, height), t.bg, t.bg, true);
+        let mut live = Scene::new();
+        super::super::kit::plot(&mut live, t, w.plot());
+        paint_history(&mut live, t, w.plot(), &w.cols, &w.values, &w.scales);
+        let damage = w.damage.pending();
+        let key = (u64::from(w.size.0) << 32) | u64::from(w.size.1);
+        let frame = w.canvas.frame_damaged(scale, key, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        w.damage.clear();
+        frame.pixels.to_vec()
+    }
+
+    fn feed(shared: &Shared, cols: usize) {
+        let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+        for j in 0..cols {
+            for (lane, c) in col.iter_mut().enumerate() {
+                let a = 0.5 + 0.4 * ((j + 17 * lane) as f32 * 0.07).sin().abs();
+                *c = [-a, a, -a.min(0.7), a.min(0.7)];
+            }
+            shared.push_history(&col);
+        }
+    }
+
+    /// A theme change must repaint the pop-out's plot as the baseline does: live.
+    #[test]
+    fn theme_change_repaints_plot_like_baseline() {
+        let _lock = lock();
+        let old = load_theme();
+        let _restore = RestoreTheme(old);
+        store_theme(ThemeId::Light);
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 900);
+        let mut w = HistoryWindow::new(shared.clone());
+        let mut reference = HistoryWindow::new(shared);
+        for win in [&mut w, &mut reference] {
+            win.tick(1.0 / 30.0);
+        }
+        let _ = w.render(1.0);
+        let _ = render_live_plate(&mut reference, 1.0);
+        store_theme(ThemeId::Dark);
+        w.tick(1.0 / 30.0);
+        reference.tick(1.0 / 30.0);
+        let got = w.render(1.0).pixels.to_vec();
+        let want = render_live_plate(&mut reference, 1.0);
+        let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "{diff} pixels differ from the live plate after a theme change");
+    }
 
     #[test]
     fn resizes_and_draws_from_shared_state_alone() {
+        let _lock = lock();
         let shared = Arc::new(Shared::default());
         let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
         for c in col.iter_mut() {
