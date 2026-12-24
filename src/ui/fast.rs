@@ -324,7 +324,7 @@ fn flush(fb: &mut Framebuffer, scratch: &mut Vec<Cmd>, pending: &mut Vec<Cmd>, s
     if font != FontId::DEFAULT {
         scratch.push(Cmd::Font(font));
     }
-    scratch.extend(pending.drain(..));
+    scratch.append(pending);
     let scene = Scene { cmds: std::mem::take(scratch) };
     fb.replay(&scene, scale);
     *scratch = scene.cmds;
@@ -597,6 +597,7 @@ fn paint_polyline(fb: &mut Framebuffer, clips: &[Clip], pts: &[Point], closed: b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_plain<D: Fn(f32, f32) -> f32>(fb: &mut Framebuffer, clips: &[Clip], x0: usize, y0: usize, x1: usize, y1: usize, dist: D, fill: &Fill) {
     for y in y0..y1 {
         let py = y as f32 + 0.5;
@@ -798,7 +799,7 @@ mod tests {
         s.fill_rect(Rect::new(0.0, 0.0, 180.0, 140.0), Color(0xff203040), Color(0xff102030), true);
         s.fill_round(Rect::new(8.0, 8.0, 120.0, 80.0), 9.0, Color(0xffd0a040), Color(0x80204060), true);
         s.stroke_round(Rect::new(8.0, 8.0, 120.0, 80.0), 9.0, Color(0xffe0e0e0), 2.5);
-        s.fill_ellipse(Rect::new(20.0, 20.0, 60.0, 44.0), Color(0xff80c0ff), Color(0x40ff8040), false);
+        s.fill_ellipse(Rect::new(20.0, 20.0, 60.0, 44.0), Color(0xff80c0ff), Color(0x40ff8040));
         s.stroke_ellipse(Rect::new(20.0, 20.0, 60.0, 44.0), Color(0xc0ffffff), 3.0);
         s.line(Point::new(10.0, 120.0), Point::new(170.0, 90.0), Color(0xff00ff80), 3.5);
         s.line(Point::new(10.0, 130.0), Point::new(170.0, 130.0), Color(0x80ffffff), 1.0);
