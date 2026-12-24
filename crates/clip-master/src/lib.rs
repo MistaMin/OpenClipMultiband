@@ -455,6 +455,26 @@ impl ClipEngine for Master {
         36 + 5 + 2 + 1 + FORECAST_DELAY
     }
     fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: the checks above prove both instructions are present.
+            return unsafe { self.process_fma(l, r) };
+        }
+        self.run(l, r);
+    }
+}
+
+impl Master {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn process_fma(&mut self, l: &mut [f32], r: &mut [f32]) {
+        self.run(l, r);
+    }
+
+    // One fused operation has one correctly rounded result, so the instruction and the
+    // plain x86_64 library call give the same bits.
+    #[inline(always)]
+    fn run(&mut self, l: &mut [f32], r: &mut [f32]) {
         if l.is_empty() || r.is_empty() {
             return;
         }
@@ -672,6 +692,47 @@ mod lanes_test {
                 assert_eq!(la.to_bits(), lb.to_bits(), "detect last rate={rate} n={n}");
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn process_fma_matches_plain_bit_for_bit() {
+        let translated = std::process::Command::new("sysctl")
+            .args(["-n", "sysctl.proc_translated"])
+            .output()
+            .is_some_and(|o| o.status.success() && o.stdout == b"1\n");
+        if !translated && !std::is_x86_feature_detected!("fma") {
+            return;
+        }
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
+            if seed & 0x3ff == 0 {
+                -0.0
+            } else {
+                v * 3.0
+            }
+        };
+        let n = 4096;
+        let left: Vec<f32> = (0..n).map(|_| next()).collect();
+        let right: Vec<f32> = (0..n).map(|_| next()).collect();
+        let setup = || {
+            let mut e = Master::new();
+            e.prepare(48_000.0, 512);
+            e.set(0.7, 0.4, 0.6);
+            e
+        };
+        let (mut plain, mut fused, mut dispatch) = (setup(), setup(), setup());
+        let (mut lp, mut rp) = (left.clone(), right.clone());
+        let (mut lf, mut rf) = (left.clone(), right.clone());
+        let (mut ld, mut rd) = (left, right);
+        plain.run(&mut lp, &mut rp);
+        // SAFETY: Rosetta or the CPU reports FMA, and the check above returned otherwise.
+        unsafe { fused.process_fma(&mut lf, &mut rf) };
+        dispatch.process(&mut ld, &mut rd);
+        assert!(same(&lp, &lf) && same(&rp, &rf), "process_fma output");
+        assert!(same(&lp, &ld) && same(&rp, &rd), "process output");
     }
 }
 
