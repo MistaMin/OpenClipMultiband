@@ -25,12 +25,18 @@ impl<const CAP: usize> Default for Window<CAP> {
     }
 }
 impl<const CAP: usize> Window<CAP> {
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn put(&mut self, history: usize, x: &[f32]) {
+        self.put_body(history, x);
+    }
+    #[inline(always)]
+    fn put_body(&mut self, history: usize, x: &[f32]) {
         self.samples[history..history + x.len()].copy_from_slice(x);
     }
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn finish(&mut self, history: usize, n: usize) {
+        self.finish_body(history, n);
+    }
+    #[inline(always)]
+    fn finish_body(&mut self, history: usize, n: usize) {
         self.samples.copy_within(n..n + history, 0);
     }
 }
@@ -63,10 +69,23 @@ fn pairs_out<const M: usize>(
 }
 
 impl<const CAP: usize> Window<CAP> {
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
+        self.interpolate_body::<false, M>(x, out, taps);
+    }
+
+    #[inline(always)]
+    fn interpolate_body<const FMA: bool, const M: usize>(
+        &mut self,
+        x: &[f32],
+        out: &mut [f32],
+        taps: &[f32; M],
+    ) {
         let n = x.len();
-        self.put(2 * M, x);
+        if FMA {
+            self.put_body(2 * M, x);
+        } else {
+            self.put(2 * M, x);
+        }
         let a = &self.samples;
 
         for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
@@ -83,7 +102,11 @@ impl<const CAP: usize> Window<CAP> {
                 pair.copy_from_slice(&[even, odd]);
             }
         }
-        self.finish(2 * M, n);
+        if FMA {
+            self.finish_body(2 * M, n);
+        } else {
+            self.finish(2 * M, n);
+        }
     }
 }
 
@@ -93,8 +116,19 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
-    fn apply<const FMA: bool, const ME: usize, const MO: usize>(
+    fn apply<const ME: usize, const MO: usize>(
+        &mut self,
+        x: &[f32],
+        out: &mut [f32],
+        centre: f32,
+        even: &[f32; ME],
+        odd: &[f32; MO],
+    ) {
+        self.apply_body::<false, ME, MO>(x, out, centre, even, odd);
+    }
+
+    #[inline(always)]
+    fn apply_body<const FMA: bool, const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
         out: &mut [f32],
@@ -135,8 +169,13 @@ impl<const CAP: usize> Decimator<CAP> {
                 *o = v;
             }
         }
-        self.even.finish(2 * m, n);
-        self.odd.finish(2 * m, n);
+        if FMA {
+            self.even.finish_body(2 * m, n);
+            self.odd.finish_body(2 * m, n);
+        } else {
+            self.even.finish(2 * m, n);
+            self.odd.finish(2 * m, n);
+        }
     }
 }
 
@@ -150,8 +189,11 @@ struct FrameSettings {
     release: f32,
 }
 impl FrameSettings {
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn primitive(self, x: f64) -> f64 {
+        self.primitive_body(x)
+    }
+    #[inline(always)]
+    fn primitive_body(self, x: f64) -> f64 {
         let ceiling = self.ceiling as f64;
         let width = self.width as f64;
         let k = ceiling - width;
@@ -165,8 +207,11 @@ impl FrameSettings {
             + d * d * (0.5 + t * t * (-0.25 + 0.1 * t))
             + ceiling * (a - (ceiling + width)).max(0.0)
     }
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn mean(self, mid: f32, half: f32) -> f32 {
+        self.mean_body::<false>(mid, half)
+    }
+    #[inline(always)]
+    fn mean_body<const FMA: bool>(self, mid: f32, half: f32) -> f32 {
         if mid.abs() + half <= self.ceiling - self.width {
             return mid;
         }
@@ -175,14 +220,31 @@ impl FrameSettings {
         }
         // Limit cancellation for nearly equal endpoints.
         if half <= 0.002 * self.width {
-            return self.clip(mid);
+            return if FMA {
+                self.clip_body(mid)
+            } else {
+                self.clip(mid)
+            };
         }
         let (mid, half) = (mid as f64, half as f64);
-        ((self.primitive(mid + half) - self.primitive(mid - half)) / (2.0 * half)) as f32
+        let hi = if FMA {
+            self.primitive_body(mid + half)
+        } else {
+            self.primitive(mid + half)
+        };
+        let lo = if FMA {
+            self.primitive_body(mid - half)
+        } else {
+            self.primitive(mid - half)
+        };
+        ((hi - lo) / (2.0 * half)) as f32
     }
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
-    #[cfg_attr(not(target_arch = "x86_64"), inline)]
+    #[inline]
     fn clip(self, x: f32) -> f32 {
+        self.clip_body(x)
+    }
+    #[inline(always)]
+    fn clip_body(self, x: f32) -> f32 {
         let a = x.abs();
         let knee = self.ceiling - self.width;
         let t = ((a - knee) * self.inv_span).clamp(0.0, 1.0);
@@ -237,12 +299,25 @@ impl Channel {
         let x2 = &mut x2[..n * 2];
         let mut x4 = [0.0; TILE * 4];
         let x4 = &mut x4[..n * 4];
-        self.up.interpolate(x, x2, &OUTER);
-        self.inner_up.interpolate(x2, x4, &INNER);
+        if FMA {
+            self.up.interpolate_body::<FMA, _>(x, x2, &OUTER);
+            self.inner_up.interpolate_body::<FMA, _>(x2, x4, &INNER);
+        } else {
+            self.up.interpolate(x, x2, &OUTER);
+            self.inner_up.interpolate(x2, x4, &INNER);
+        }
         let mut x8 = [0.0; TILE * 8];
         let x8 = &mut x8[..8 * n];
-        self.top_up
-            .interpolate(x4, &mut self.intervals.samples[9..9 + 8 * n], &TOP);
+        if FMA {
+            self.top_up.interpolate_body::<FMA, _>(
+                x4,
+                &mut self.intervals.samples[9..9 + 8 * n],
+                &TOP,
+            );
+        } else {
+            self.top_up
+                .interpolate(x4, &mut self.intervals.samples[9..9 + 8 * n], &TOP);
+        }
         // Read the centred tangent eight oversampled ticks behind the input.
         let v = &self.intervals.samples;
         for (i, (out, &ctl)) in x8.as_chunks_mut::<8>().0.iter_mut().zip(ctrl).enumerate() {
@@ -250,25 +325,48 @@ impl Channel {
                 let k = 8 * i + j;
                 let mid = v[k + 1];
                 let half = 0.25 * (v[k + 2] - v[k]).abs();
-                *a = ctl.mean(mid, half);
+                *a = if FMA {
+                    ctl.mean_body::<FMA>(mid, half)
+                } else {
+                    ctl.mean(mid, half)
+                };
             }
         }
-        self.intervals.finish(9, 8 * n);
-        self.top_down
-            .apply::<FMA, _, _>(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
-        self.inner_down
-            .apply::<FMA, _, _>(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
-        self.down.apply::<FMA, _, _>(
-            x2,
-            &mut self.audio.samples[31..31 + n],
-            bank.centre,
-            &bank.even,
-            &bank.odd,
-        );
-        probe.detect(&self.audio.samples, peak, &mut self.last_quarter);
+        if FMA {
+            self.intervals.finish_body(9, 8 * n);
+            self.top_down
+                .apply_body::<FMA, _, _>(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
+            self.inner_down
+                .apply_body::<FMA, _, _>(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
+            self.down.apply_body::<FMA, _, _>(
+                x2,
+                &mut self.audio.samples[31..31 + n],
+                bank.centre,
+                &bank.even,
+                &bank.odd,
+            );
+            probe.detect_body(&self.audio.samples, peak, &mut self.last_quarter);
+        } else {
+            self.intervals.finish(9, 8 * n);
+            self.top_down.apply(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
+            self.inner_down
+                .apply(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
+            self.down.apply(
+                x2,
+                &mut self.audio.samples[31..31 + n],
+                bank.centre,
+                &bank.even,
+                &bank.odd,
+            );
+            probe.detect(&self.audio.samples, peak, &mut self.last_quarter);
+        }
         let emit = 31 - FORECAST_DELAY;
         x.copy_from_slice(&self.audio.samples[emit..emit + n]);
-        self.audio.finish(31, n);
+        if FMA {
+            self.audio.finish_body(31, n);
+        } else {
+            self.audio.finish(31, n);
+        }
     }
 }
 
@@ -319,8 +417,11 @@ impl PeakDetector {
             half: std::array::from_fn(|i| h(i as f64 - 15.5)),
         }
     }
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn detect(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
+        self.detect_body(x, peak, last);
+    }
+    #[inline(always)]
+    fn detect_body(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
         let n = peak.len();
         for c in 0..TILE / LANES {
             let k = c * LANES;
@@ -415,8 +516,11 @@ impl Master {
         }
     }
     // Five forecast gain values spread the attack across the look-ahead.
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn gain(&mut self, peak: f32, c: f32, release: f32) -> f32 {
+        self.gain_body(peak, c, release)
+    }
+    #[inline(always)]
+    fn gain_body(&mut self, peak: f32, c: f32, release: f32) -> f32 {
         let required = (0.996 * c / peak.max(1e-12)).min(1.0);
         self.envelope =
             (required as f64).min(self.envelope + release as f64 * (1.0 - self.envelope));
@@ -425,8 +529,11 @@ impl Master {
         self.cursor = (self.cursor + 1) % GAIN_TAPS;
         (self.gain_sum / GAIN_TAPS as f64) as f32
     }
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn coefficients(&self) -> FrameSettings {
+        self.coefficients_body()
+    }
+    #[inline(always)]
+    fn coefficients_body(&self) -> FrameSettings {
         let c = self.current.ceiling;
         let w = c * (0.035 + 0.40 * self.current.shape);
         let release = 1.0 / (self.rate * (0.008 + 0.072 * self.current.character));
@@ -515,7 +622,12 @@ impl Master {
         for (left, right) in l.chunks_mut(TILE).zip(r.chunks_mut(TILE)) {
             let n = left.len().min(right.len());
             let (left, right) = (&mut left[..n], &mut right[..n]);
-            let mut controls = [self.coefficients(); TILE];
+            let first = if FMA {
+                self.coefficients_body()
+            } else {
+                self.coefficients()
+            };
+            let mut controls = [first; TILE];
             if self.current != self.target {
                 for control in &mut controls[..n] {
                     fn slew(x: &mut f32, target: f32, alpha: f32) {
@@ -529,19 +641,23 @@ impl Master {
                         self.target.character,
                         self.smooth,
                     );
-                    *control = self.coefficients();
+                    *control = if FMA {
+                        self.coefficients_body()
+                    } else {
+                        self.coefficients()
+                    };
                 }
             }
             let mut peak = [0.0; TILE];
             if FMA {
-                self.ch[0].render_body::<true>(
+                self.ch[0].render_body::<FMA>(
                     left,
                     &controls,
                     &self.down,
                     &self.probe,
                     &mut peak[..n],
                 );
-                self.ch[1].render_body::<true>(
+                self.ch[1].render_body::<FMA>(
                     right,
                     &controls,
                     &self.down,
@@ -553,7 +669,11 @@ impl Master {
                 self.ch[1].render(right, &controls, &self.down, &self.probe, &mut peak[..n]);
             }
             for (((l, r), &p), ctl) in left.iter_mut().zip(right).zip(&peak).zip(&controls) {
-                let gain = self.gain(p, ctl.ceiling, ctl.release);
+                let gain = if FMA {
+                    self.gain_body(p, ctl.ceiling, ctl.release)
+                } else {
+                    self.gain(p, ctl.ceiling, ctl.release)
+                };
                 let rail = self.target.ceiling;
                 *l = (*l * gain).clamp(-rail, rail);
                 *r = (*r * gain).clamp(-rail, rail);
