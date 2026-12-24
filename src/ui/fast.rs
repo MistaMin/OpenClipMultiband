@@ -397,70 +397,116 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
     let qx = |col: usize| ((col as f32 + 0.5) - cx).abs() - hx;
     let qy = |row: usize| ((row as f32 + 0.5) - cy).abs() - hy;
     let cov = |q: f32| (0.5 - q).clamp(0.0, 1.0);
+    let dist = |qx: f32, qy: f32| {
+        let (ox, oy) = (qx.max(0.0), qy.max(0.0));
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0)
+    };
     // Skip a neighbour only when its coverage is exactly zero; the full ones are a range inside.
     let (mut pa, mut pb) = (x0, x1);
-    while pa < pb && cov(qx(pa)) == 0.0 {
+    let mut ca;
+    loop {
+        if pa >= pb {
+            return true;
+        }
+        ca = cov(qx(pa));
+        if ca != 0.0 {
+            break;
+        }
         pa += 1;
     }
-    while pb > pa && cov(qx(pb - 1)) == 0.0 {
+    let mut cb;
+    loop {
+        if pb - 1 == pa {
+            cb = ca;
+            break;
+        }
+        cb = cov(qx(pb - 1));
+        if cb != 0.0 {
+            break;
+        }
         pb -= 1;
     }
-    if pa >= pb {
-        return true;
-    }
     let (mut fa, mut fb_col) = (pa, pb);
-    while fa < fb_col && cov(qx(fa)) < 1.0 {
+    if ca < 1.0 {
         fa += 1;
+        while fa < pb && cov(qx(fa)) < 1.0 {
+            fa += 1;
+        }
     }
-    while fb_col > fa && cov(qx(fb_col - 1)) < 1.0 {
+    if cb < 1.0 {
         fb_col -= 1;
+        while fb_col > fa && cov(qx(fb_col - 1)) < 1.0 {
+            fb_col -= 1;
+        }
+    }
+    if fa > fb_col {
+        fb_col = fa;
     }
     let (mut qa, mut qb) = (y0, y1);
-    while qa < qb && cov(qy(qa)) == 0.0 {
+    let mut da;
+    loop {
+        if qa >= qb {
+            return true;
+        }
+        da = cov(qy(qa));
+        if da != 0.0 {
+            break;
+        }
         qa += 1;
     }
-    while qb > qa && cov(qy(qb - 1)) == 0.0 {
+    let mut db;
+    loop {
+        db = cov(qy(qb - 1));
+        if db != 0.0 {
+            break;
+        }
         qb -= 1;
     }
-    if qa >= qb {
-        return true;
-    }
     let (mut ra, mut rb) = (qa, qb);
-    while ra < rb && cov(qy(ra)) < 1.0 {
+    if da < 1.0 {
         ra += 1;
+        while ra < qb && cov(qy(ra)) < 1.0 {
+            ra += 1;
+        }
     }
-    while rb > ra && cov(qy(rb - 1)) < 1.0 {
+    if db < 1.0 {
         rb -= 1;
+        while rb > ra && cov(qy(rb - 1)) < 1.0 {
+            rb -= 1;
+        }
+    }
+    if ra > rb {
+        rb = ra;
     }
     if !clips.is_empty() && !clips_cover(clips, pa, qa, pb, qb) {
         return false;
     }
     let width = fb.width;
-    let edge = |line: &mut [u32], col: usize, py: f32| {
-        let px = col as f32 + 0.5;
-        let c = cov(sd_round(px, py, cx, cy, hx, hy, 0.0));
+    let edge = |line: &mut [u32], col: usize, qy: f32| {
+        let qx = ((col as f32 + 0.5) - cx).abs() - hx;
+        let c = cov(dist(qx, qy));
         if c > 0.0 {
             blend(&mut line[col], color, c);
         }
     };
     for row in qa..ra {
         let line = &mut fb.pixels[row * width..];
-        let py = row as f32 + 0.5;
+        let qy = qy(row);
         for col in pa..pb {
-            edge(line, col, py);
+            edge(line, col, qy);
         }
     }
     let sides = pa < fa || fb_col < pb;
     for row in ra..rb {
         let line = &mut fb.pixels[row * width..];
         if sides {
-            let py = row as f32 + 0.5;
+            let qy = qy(row);
             for col in pa..fa {
-                edge(line, col, py);
+                edge(line, col, qy);
             }
             solid(&mut line[fa..fb_col], color);
             for col in fb_col..pb {
-                edge(line, col, py);
+                edge(line, col, qy);
             }
         } else {
             solid(&mut line[fa..fb_col], color);
@@ -468,11 +514,16 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
     }
     for row in rb..qb {
         let line = &mut fb.pixels[row * width..];
-        let py = row as f32 + 0.5;
+        let qy = qy(row);
         // Full-x columns on a partial row share one distance: qx <= -0.5 leaves only qy.
-        let mid = if fa < fb_col { cov(sd_round(fa as f32 + 0.5, py, cx, cy, hx, hy, 0.0)) } else { 0.0 };
+        let mid = if fa < fb_col {
+            let d = if qy <= 0.0 { qy } else { (qy * qy).sqrt() };
+            cov(d)
+        } else {
+            0.0
+        };
         for col in pa..fa {
-            edge(line, col, py);
+            edge(line, col, qy);
         }
         if mid > 0.0 {
             for p in &mut line[fa..fb_col] {
@@ -480,7 +531,7 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
             }
         }
         for col in fb_col..pb {
-            edge(line, col, py);
+            edge(line, col, qy);
         }
     }
     true
