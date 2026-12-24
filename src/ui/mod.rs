@@ -312,6 +312,8 @@ pub struct ClipEditor {
     /// The active curve, sampled, and the settings it was sampled at.
     curve: Vec<f32>,
     curve_key: Option<Vec<u32>>,
+    /// The key the cached static layer was painted for (see `layer_key`).
+    layer_key: Option<u64>,
 }
 
 pub fn make_editor(host: EditorHost) -> Option<Box<dyn Editor>> {
@@ -344,6 +346,7 @@ impl ClipEditor {
             drawing: None,
             curve: vec![0.0; TAB],
             curve_key: None,
+            layer_key: None,
         };
         e.build();
         e.refresh_curve();
@@ -595,6 +598,26 @@ impl ClipEditor {
         (u, v)
     }
 
+    /// What the static layer paints from: the theme, the scale, the band layout, the curve
+    /// switch, the solo and mute states.
+    fn layer_key(&self, scale: f32) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
+        mix(self.theme as u64);
+        mix(u64::from(scale.to_bits()));
+        for p in [P_BAND_COUNT, P_BANDS_OPEN, P_CURVE_ON] {
+            mix(u64::from(self.values[p].to_bits()));
+        }
+        for v in &self.values[P_XOVER_BASE..P_XOVER_BASE + MAX_SPLITS] {
+            mix(u64::from(v.to_bits()));
+        }
+        for bl in BANDS.iter() {
+            mix(u64::from(self.values[bl.solo].to_bits()));
+            mix(u64::from(self.values[bl.mute].to_bits()));
+        }
+        h
+    }
+
     // ---- painting ----
 
     fn paint_layer(&self, s: &mut Scene) {
@@ -638,35 +661,10 @@ impl ClipEditor {
         plate_label(s, t, WAVE_VIEW.0 + 3.0, wave_y(0.0) + 5.0, "+6 dB OVER", t.dim);
         kit::dashed_h(s, CURVE_VIEW.0 + 2.0, CURVE_VIEW.0 + CURVE_VIEW.2 - 2.0, curve_y(1.0), 3.0, 3.0, t.over.with_alpha(0.7), 1.0);
         kit::dashed(s, &[Point::new(curve_x(0.0), curve_y(0.0)), Point::new(curve_x(CURVE_TOP), curve_y(CURVE_TOP))], 3.0, 3.0, t.dim, 1.0);
-        let half = TAB / 2;
-        let curve_pts: Vec<Point> = (half..TAB)
-            .map(|i| {
-                let u = (i as f32 / (TAB - 1) as f32 * 2.0 - 1.0) * U_RANGE;
-                Point::new(curve_x(u), curve_y(self.curve[i]))
-            })
-            .collect();
-        kit::curve(s, curve_pts, t.accent, 2.0);
-        if self.drawn_on() {
-            for k in 1..=CURVE_POINTS {
-                let u = 2.0 * k as f32 / CURVE_POINTS as f32;
-                let v = self.values[P_CURVE_BASE + k - 1] / 100.0;
-                s.fill_ellipse_solid(Scene::ellipse_at(Point::new(curve_x(u), curve_y(v)), 2.5), t.text);
-            }
-        }
         for v in [-1.0f32, 1.0] {
             kit::dashed_h(s, WAVE_VIEW.0 + 2.0, WAVE_VIEW.0 + WAVE_VIEW.2 - 2.0, wave_y(v), 3.0, 3.0, t.over.with_alpha(0.7), 1.0);
         }
         s.line(Point::new(WAVE_VIEW.0, wave_y(0.0)), Point::new(WAVE_VIEW.0 + WAVE_VIEW.2, wave_y(0.0)), t.grid_strong, 1.0);
-        let wave = |f: &dyn Fn(f32) -> f32| -> Vec<Point> {
-            (0..=112)
-                .map(|i| {
-                    let ph = i as f32 / 112.0 * 2.0 * std::f32::consts::PI;
-                    Point::new(WAVE_VIEW.0 + WAVE_VIEW.2 * i as f32 / 112.0, wave_y(f(2.0 * ph.sin())))
-                })
-                .collect()
-        };
-        kit::curve(s, wave(&|u| u), t.dim, 1.0);
-        kit::curve(s, wave(&|u| self.curve_at(u)), t.accent, 2.0);
 
         // Crossover strip.
         let n = self.active_bands();
@@ -731,12 +729,42 @@ impl ClipEditor {
         kit::inset(s, t, MIX_PANEL, 7.0);
         s.text(Point::new(MIX_PANEL.0 + 10.0, OUT_ON_RECT.1 + 9.0), "MIX & OUTPUT", t.text, 9.0, false);
 
-        let focused_param = self.focused_param();
-        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
+        for cell in &self.cells {
             kit::paint_static(s, t, cell);
-            kit::paint_value(s, t, cell, c, c.value(), focused_param == Some(cell.param));
         }
-        // The pencil on its button.
+    }
+
+    /// The curve view and the sine through it: what the algorithm and its settings draw.
+    fn paint_curve(&self, s: &mut Scene, t: &Theme) {
+        let half = TAB / 2;
+        let curve_pts: Vec<Point> = (half..TAB)
+            .map(|i| {
+                let u = (i as f32 / (TAB - 1) as f32 * 2.0 - 1.0) * U_RANGE;
+                Point::new(curve_x(u), curve_y(self.curve[i]))
+            })
+            .collect();
+        kit::curve(s, curve_pts, t.accent, 2.0);
+        if self.drawn_on() {
+            for k in 1..=CURVE_POINTS {
+                let u = 2.0 * k as f32 / CURVE_POINTS as f32;
+                let v = self.values[P_CURVE_BASE + k - 1] / 100.0;
+                s.fill_ellipse_solid(Scene::ellipse_at(Point::new(curve_x(u), curve_y(v)), 2.5), t.text);
+            }
+        }
+        let wave = |f: &dyn Fn(f32) -> f32| -> Vec<Point> {
+            (0..=112)
+                .map(|i| {
+                    let ph = i as f32 / 112.0 * 2.0 * std::f32::consts::PI;
+                    Point::new(WAVE_VIEW.0 + WAVE_VIEW.2 * i as f32 / 112.0, wave_y(f(2.0 * ph.sin())))
+                })
+                .collect()
+        };
+        kit::curve(s, wave(&|u| u), t.dim, 1.0);
+        kit::curve(s, wave(&|u| self.curve_at(u)), t.accent, 2.0);
+    }
+
+    /// The pencil on its button.
+    fn paint_pencil(&self, s: &mut Scene, t: &Theme) {
         let (px, py) = (PENCIL_RECT.0 + PENCIL_RECT.2 * 0.5, PENCIL_RECT.1 + PENCIL_RECT.3 * 0.5);
         let ink = if self.drawn_on() { t.on_accent } else { t.text };
         s.line(Point::new(px - 5.0, py + 5.0), Point::new(px + 4.0, py - 4.0), ink, 3.0);
@@ -753,6 +781,12 @@ impl ClipEditor {
 
     fn paint_live(&self, s: &mut Scene) {
         let t = self.t();
+        self.paint_curve(s, t);
+        let focused_param = self.focused_param();
+        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
+            kit::paint_value(s, t, cell, c, c.value(), focused_param == Some(cell.param));
+        }
+        self.paint_pencil(s, t);
 
         paint_history(s, t, HIST_RECT, &self.history, &self.values, &self.hist_scale);
         if pops::SUPPORTED {
@@ -848,24 +882,17 @@ impl Editor for ClipEditor {
     fn render(&mut self, scale: f32) -> Frame<'_> {
         self.sync();
         self.refresh_curve();
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
-        mix(self.theme as u64);
-        for v in &self.values {
-            mix(v.to_bits() as u64);
-        }
-        let focused_param = self.focused_param();
-        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
-            mix(cell.param as u64);
-            mix(c.value().to_bits() as u64);
-            mix(u64::from(c.hover()) | (u64::from(c.pressed()) << 1) | (u64::from(focused_param == Some(cell.param)) << 2));
-        }
+        let h = self.layer_key(scale);
+        let rebuild = self.layer_key != Some(h);
         let mut layer = Scene::new();
-        self.paint_layer(&mut layer);
+        if rebuild {
+            self.paint_layer(&mut layer);
+        }
         let mut live = Scene::new();
         self.paint_live(&mut live);
         let damage = self.damage.pending();
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        self.layer_key = Some(h);
         self.damage.clear();
         frame
     }
@@ -1042,6 +1069,9 @@ impl Editor for ClipEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `render` sets the process-wide device scale; serialise the tests that render.
+    static RENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn editor(bands: usize) -> ClipEditor {
         let mut e = ClipEditor::new(EditorHost::detached());
@@ -1272,6 +1302,87 @@ mod tests {
                 e.tick(1.0 / hz);
             }
             assert!((e.meters[0][0] + 24.0).abs() < 0.1, "fall after 1s at {hz}Hz: {}", e.meters[0][0]);
+        }
+    }
+
+    /// A sequence of state changes: every cached-layer frame must equal a freshly made editor
+    /// in the same state, bit for bit.
+    #[test]
+    fn cached_layer_frames_match_a_fresh_editor() {
+        let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[derive(Clone, Copy)]
+        enum Step {
+            Value(usize, f32),
+            Hover,
+            Press,
+            Release,
+            Focus,
+            Theme,
+            Bands(usize),
+            Crossover(f32),
+            Solo(usize),
+            Scale(f32),
+        }
+        fn point(e: &ClipEditor, p: usize) -> (f32, f32) {
+            let r = e.cells.iter().find(|c| c.param == p).expect("cell").rect;
+            (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+        }
+        fn apply(e: &mut ClipEditor, step: Step, scale: &mut f32) {
+            match step {
+                Step::Value(p, v) => e.param_changed(p, v),
+                Step::Hover => {
+                    let (x, y) = point(e, P_MIX);
+                    e.mouse_move(x, y);
+                }
+                Step::Press => {
+                    let (x, y) = point(e, P_INPUT);
+                    e.mouse_down(x, y, 1);
+                }
+                Step::Release => {
+                    let (x, y) = point(e, P_INPUT);
+                    e.mouse_up(x, y);
+                }
+                Step::Focus => {
+                    e.focus_changed(true);
+                    e.key_down(Key::Tab, Modifiers::NONE);
+                }
+                Step::Theme => {
+                    e.theme = e.theme.next();
+                    e.damage.add_all();
+                }
+                Step::Bands(n) => e.param_changed(P_BAND_COUNT, (n - 1) as f32),
+                Step::Crossover(hz) => e.param_changed(P_XOVER_BASE, hz),
+                Step::Solo(b) => e.param_changed(BANDS[b].solo, 1.0),
+                Step::Scale(s) => *scale = s,
+            }
+        }
+        let steps = [
+            Step::Value(P_MIX, 35.0),
+            Step::Hover,
+            Step::Press,
+            Step::Release,
+            Step::Focus,
+            Step::Theme,
+            Step::Bands(6),
+            Step::Crossover(600.0),
+            Step::Solo(1),
+            Step::Scale(2.0),
+            Step::Scale(1.0),
+            Step::Value(P_INPUT, 4.0),
+        ];
+        let mut e = editor(4);
+        let mut scale = 1.0f32;
+        let _ = e.render(scale);
+        for (i, &step) in steps.iter().enumerate() {
+            apply(&mut e, step, &mut scale);
+            let got = e.render(scale).pixels.to_vec();
+            let mut fresh = editor(4);
+            let mut fresh_scale = 1.0f32;
+            for &s in &steps[..=i] {
+                apply(&mut fresh, s, &mut fresh_scale);
+            }
+            let want = fresh.render(fresh_scale).pixels.to_vec();
+            assert!(got == want, "frame {i} differs from a freshly made editor");
         }
     }
 
