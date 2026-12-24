@@ -34,7 +34,7 @@ impl<const CAP: usize> Window<CAP> {
 }
 
 /// Neighbouring outputs computed side by side.
-const LANES: usize = 16;
+const LANES: usize = 32;
 
 /// `acc[j] = (x[a - i + j] + x[b + i + j]).mul_add(taps[i], acc[j])` for every tap in order.
 /// `x` starts at the lowest sample any tap reads.
@@ -50,26 +50,26 @@ fn pairs<const M: usize>(acc: &mut [f32; LANES], x: &[f32], taps: &[f32; M], a: 
 }
 
 impl<const CAP: usize> Window<CAP> {
-    #[inline(always)]
     fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
         let n = x.len();
         self.put(2 * M, x);
         let a = &self.samples;
-        for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
-            let k = k * LANES;
-            let mut mids = [0.0; LANES];
-            pairs(&mut mids, &a[k + 1..k + 2 * M + 16], taps, M - 1, M);
-            for ((pair, &even), &odd) in out
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(&a[M + k..])
-                .zip(&mids)
-            {
-                pair.copy_from_slice(&[even, odd]);
+
+            for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
+                let k = k * LANES;
+                let mut mids = [0.0; LANES];
+                pairs(&mut mids, &a[k + 1..k + 2 * M + LANES], taps, M - 1, M);
+                for ((pair, &even), &odd) in out
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&a[M + k..])
+                    .zip(&mids)
+                {
+                    pair.copy_from_slice(&[even, odd]);
+                }
             }
-        }
-        self.finish(2 * M, n);
+                self.finish(2 * M, n);
     }
 }
 
@@ -79,7 +79,6 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
-    #[inline(always)]
     fn apply<const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
@@ -100,16 +99,23 @@ impl<const CAP: usize> Decimator<CAP> {
             *e = pair[0];
             *o = pair[1];
         }
-        for (k, out) in out.chunks_mut(LANES).enumerate() {
-            let k = k * LANES;
-            let ewin = &self.even.samples[k..k + 2 * m + LANES];
-            let owin = &self.odd.samples[k..k + 2 * m + LANES];
-            let mut y: [f32; LANES] = std::array::from_fn(|j| centre * ewin[m + j]);
-            pairs(&mut y, ewin, even, m - 1, m + 1);
-            pairs(&mut y, owin, odd, m - 1, m);
-            out.copy_from_slice(&y[..out.len()]);
-        }
-        self.even.finish(2 * m, n);
+
+            for (k, out) in out.chunks_mut(LANES).enumerate() {
+                let k = k * LANES;
+                let ewin = &self.even.samples[k..k + 2 * m + LANES];
+                let owin = &self.odd.samples[k..k + 2 * m + LANES];
+                let mut y = [0.0f32; LANES];
+                let cwin = &ewin[m..m + LANES];
+                for j in 0..LANES {
+                    y[j] = centre * cwin[j];
+                }
+                pairs(&mut y, ewin, even, m - 1, m + 1);
+                pairs(&mut y, owin, odd, m - 1, m);
+                for (o, &v) in out.iter_mut().zip(&y) {
+                    *o = v;
+                }
+            }
+                self.even.finish(2 * m, n);
         self.odd.finish(2 * m, n);
     }
 }
@@ -240,6 +246,12 @@ impl OutputFilter {
     }
 }
 
+#[inline(always)]
+fn pick(c: bool, x: f32, y: f32) -> f32 {
+    let m = u32::from(c).wrapping_neg();
+    f32::from_bits((x.to_bits() & m) | (y.to_bits() & !m))
+}
+
 struct PeakDetector {
     sum: [f32; 16],
     diff: [f32; 16],
@@ -266,7 +278,6 @@ impl PeakDetector {
             half: std::array::from_fn(|i| h(i as f64 - 15.5)),
         }
     }
-    #[inline(always)]
     fn detect(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
         let n = peak.len();
         for c in 0..TILE / LANES {
@@ -275,7 +286,7 @@ impl PeakDetector {
                 break;
             }
             let peak = &mut peak[k..(k + LANES).min(n)];
-            let x = &x[k..k + 2 * LANES + 15];
+            let x = &x[k..k + LANES + 31];
             let (mut sum, mut diff, mut half) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
             for i in 0..16 {
                 let a: &[f32; LANES] = x[i..i + LANES].try_into().unwrap();
@@ -287,35 +298,32 @@ impl PeakDetector {
                     half[j] = pair.mul_add(self.half[i], half[j]);
                 }
             }
-            let tq: [f32; LANES] = std::array::from_fn(|j| sum[j] - diff[j]);
-            let before: [f32; LANES] =
-                std::array::from_fn(|j| if j == 0 { *last } else { tq[j - 1] });
-            *last = tq[peak.len() - 1];
             let on: &[f32; LANES + 1] = x[15..16 + LANES].try_into().unwrap();
-            let refined: [f32; LANES] = std::array::from_fn(|j| {
+            let mut before = *last;
+            for (j, p) in peak.iter_mut().enumerate() {
                 let q = sum[j] + diff[j];
-                let (a, b) = (on[j], half[j]);
-                let pick = |c: bool, x: f32, y: f32| if c { x } else { y };
+                let tq = sum[j] - diff[j];
+                let (a, b, next) = (on[j], half[j], on[j + 1]);
                 let c = q.abs() > a.abs();
-                let (mid, left, right) = (pick(c, q, a), pick(c, a, before[j]), pick(c, b, q));
+                let (mid, left, right) = (pick(c, q, a), pick(c, a, before), pick(c, b, q));
                 let c = b.abs() > mid.abs();
                 let (mid, left, right) =
-                    (pick(c, b, mid), pick(c, q, left), pick(c, tq[j], right));
-                let c = tq[j].abs() > mid.abs();
+                    (pick(c, b, mid), pick(c, q, left), pick(c, tq, right));
+                let c = tq.abs() > mid.abs();
                 let (mid, left, right) = (
-                    pick(c, tq[j], mid),
+                    pick(c, tq, mid),
                     pick(c, b, left),
-                    pick(c, on[j + 1], right),
+                    pick(c, next, right),
                 );
                 // A parabola through three signed samples estimates the extremum between grid points.
                 let mag = mid.abs();
                 let curve = (2.0 * mid - left - right).abs();
                 let slope = (right - left).abs().min(curve);
-                mag + 0.125 * slope * slope / curve.max(1e-12)
-            });
-            for (p, r) in peak.iter_mut().zip(refined) {
-                *p = p.max(r);
+                let refined = mag + 0.125 * slope * slope / curve.max(1e-12);
+                *p = p.max(refined);
+                before = tq;
             }
+            *last = before;
         }
     }
 }
