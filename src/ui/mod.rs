@@ -1028,8 +1028,8 @@ impl Editor for ClipEditor {
         let mut own = built_at;
         let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| { own = openplugin::dri::goodlookindri::hardware::device_scale(); dl.append(live) }, damage);
         self.layer_key = Some(h);
-        // Built at another scale: from the next frame on at our own.
-        if built_at != own {
+        // The first frame at a scale, or one built at another: once more at our own.
+        if self.own_scale.0 != scale || built_at != own {
             self.own_scale = (scale, own);
             self.damage.add_all();
         } else {

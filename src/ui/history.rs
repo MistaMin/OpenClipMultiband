@@ -29,7 +29,7 @@ pub struct HistoryWindow {
     cols: Vec<HistCol>,
     values: Vec<f32>,
     scales: [f32; HIST_LANES],
-    /// The theme the last frame was drawn with.
+    /// The theme of the last tick.
     theme: ThemeId,
     /// The scale asked for when another one was found while painting, and what the canvas made of it.
     own_scale: (f32, f32),
@@ -110,8 +110,8 @@ impl Editor for HistoryWindow {
             },
             damage,
         );
-        // Built at another scale: from the next frame on at our own.
-        if built_at != own {
+        // The first frame at a scale, or one built at another: once more at our own.
+        if self.own_scale.0 != scale || built_at != own {
             self.own_scale = (scale, own);
             self.damage.add_all();
         } else {
