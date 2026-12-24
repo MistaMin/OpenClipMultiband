@@ -21,82 +21,11 @@ fn scaled_c2(c: f64, c2: f64, p: Pt) -> Pt {
 /// Shape sets the knee start `t = 0.10 + 0.85 shape` (0.8 gives the wiki's 0.78).
 pub struct ExpKnee {
     g: Glide,
-    /// Knee constants for the exact settings bits they were made from.
-    held: ExpHeld,
-}
-
-/// Constants of `exp_knee` and `scaled` for one set of `[c, shape, m]` bits.
-#[derive(Default)]
-struct ExpHeld {
-    key: [u64; 3],
-    c: f64,
-    c2: f64,
-    t: f64,
-    k: f64,
-    k2: f64,
-    two_k: f64,
-    four_k: f64,
-    twelve_k: f64,
-    half_t2: f64,
-    ab: f64,
-    m: f64,
-}
-
-impl ExpHeld {
-    fn new(c: f64, shape: f64, m: f64) -> Self {
-        let t = 0.10 + 0.85 * shape;
-        let k = 1.0 - t;
-        let two_k = 2.0 * k;
-        Self {
-            key: [c.to_bits(), shape.to_bits(), m.to_bits()],
-            c,
-            c2: c * c,
-            t,
-            k,
-            k2: k * k,
-            two_k,
-            four_k: 4.0 * k,
-            twelve_k: 12.0 * k,
-            half_t2: 0.5 * t * t,
-            ab: two_k * t + 4.0 / 3.0 * k * k,
-            m,
-        }
-    }
-    /// `exp_knee(u, t, m)` with the constants kept; same bits.
-    fn at(&self, u: f64) -> Pt {
-        let v = u.abs();
-        if v <= self.t {
-            return Pt::linear(u);
-        }
-        let w = v - self.t;
-        // exp(-w/k) - 1, clamped so the exponential never goes subnormal.
-        let em = (-(w / self.k).min(700.0)).exp_m1();
-        let (fe, fi_e, de) = (self.t - self.k * em, w + self.k2 * em, 1.0 + em);
-        let (fp, fi_p, dp) = if w < self.two_k {
-            (self.t + w - w * w / self.four_k, self.t * w + 0.5 * w * w - w * w * w / self.twelve_k, 1.0 - w / self.two_k)
-        } else {
-            (1.0, self.ab + w - self.two_k, 0.0)
-        };
-        let m = self.m;
-        Pt { f: (fe + m * (fp - fe)).copysign(u), big_f: self.half_t2 + fi_e + m * (fi_p - fi_e), df: de + m * (dp - de) }
-    }
-}
-
-impl ExpKnee {
-    fn sync(&mut self) {
-        let [c, shape, m] = self.g.cur;
-        let key = [c.to_bits(), shape.to_bits(), m.to_bits()];
-        if self.held.key != key {
-            self.held = ExpHeld::new(c, shape, m);
-        }
-    }
 }
 
 impl Default for ExpKnee {
     fn default() -> Self {
-        let mut s = Self { g: Glide::new([1.0, 0.8, 0.0]), held: ExpHeld { key: [u64::MAX; 3], ..Default::default() } };
-        s.sync();
-        s
+        Self { g: Glide::new([1.0, 0.8, 0.0]) }
     }
 }
 
@@ -127,11 +56,9 @@ impl Shaper for ExpKnee {
     }
     fn set_rate(&mut self, rate: f64) {
         self.g.set_rate(rate, [10.0; 3]);
-        self.sync();
     }
     fn set(&mut self, c: f64, s: f64, ch: f64) {
         self.g.set(c, s, ch);
-        self.sync();
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
@@ -140,14 +67,12 @@ impl Shaper for ExpKnee {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        if self.g.tick() {
-            self.sync();
-        }
+        self.g.tick();
         x
     }
     fn curve(&self, x: f64) -> Pt {
-        let h = &self.held;
-        scaled_c2(h.c, h.c2, h.at(x / h.c))
+        let [c, shape, m] = self.g.cur;
+        scaled(c, exp_knee(x / c, 0.10 + 0.85 * shape, m))
     }
 }
 
@@ -156,73 +81,11 @@ impl Shaper for ExpKnee {
 /// Hard clip at the ceiling with a quadratic knee of half-width `0.2 shape` (in ceiling units).
 pub struct Hard {
     g: Glide,
-    /// Knee constants for the exact settings bits they were made from.
-    held: HardHeld,
-}
-
-/// Constants of `hard_knee` and `scaled` for one set of `[c, shape]` bits.
-#[derive(Default)]
-struct HardHeld {
-    key: [u64; 2],
-    c: f64,
-    c2: f64,
-    w: f64,
-    a: f64,
-    one_w: f64,
-    two_w: f64,
-    four_w: f64,
-    twelve_w: f64,
-    top: f64,
-}
-
-impl HardHeld {
-    fn new(c: f64, shape: f64) -> Self {
-        let w = 0.2 * shape;
-        let one_w = 1.0 + w;
-        let two_w = 2.0 * w;
-        Self {
-            key: [c.to_bits(), shape.to_bits()],
-            c,
-            c2: c * c,
-            w,
-            a: 1.0 - w,
-            one_w,
-            two_w,
-            four_w: 4.0 * w,
-            twelve_w: 12.0 * w,
-            top: 0.5 * one_w * one_w - two_w * w / 3.0,
-        }
-    }
-    /// `hard_knee(u, w)` with the constants kept; same bits.
-    fn at(&self, u: f64) -> Pt {
-        let v = u.abs();
-        if v <= self.a {
-            return Pt::linear(u);
-        }
-        if self.w > 1e-9 && v < self.one_w {
-            let e = v - self.a;
-            let e2 = e * e;
-            return Pt { f: (v - e2 / self.four_w).copysign(u), big_f: 0.5 * v * v - e2 * e / self.twelve_w, df: 1.0 - e / self.two_w };
-        }
-        Pt { f: 1f64.copysign(u), big_f: self.top + v - self.one_w, df: 0.0 }
-    }
-}
-
-impl Hard {
-    fn sync(&mut self) {
-        let [c, shape, _] = self.g.cur;
-        let key = [c.to_bits(), shape.to_bits()];
-        if self.held.key != key {
-            self.held = HardHeld::new(c, shape);
-        }
-    }
 }
 
 impl Default for Hard {
     fn default() -> Self {
-        let mut s = Self { g: Glide::new([1.0, 0.0, 0.0]), held: HardHeld { key: [u64::MAX; 2], ..Default::default() } };
-        s.sync();
-        s
+        Self { g: Glide::new([1.0, 0.0, 0.0]) }
     }
 }
 
@@ -249,11 +112,9 @@ impl Shaper for Hard {
     }
     fn set_rate(&mut self, rate: f64) {
         self.g.set_rate(rate, [5.0; 3]);
-        self.sync();
     }
     fn set(&mut self, c: f64, s: f64, ch: f64) {
         self.g.set(c, s, ch);
-        self.sync();
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
@@ -262,14 +123,12 @@ impl Shaper for Hard {
         self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        if self.g.tick() {
-            self.sync();
-        }
+        self.g.tick();
         x
     }
     fn curve(&self, x: f64) -> Pt {
-        let h = &self.held;
-        scaled_c2(h.c, h.c2, h.at(x / h.c))
+        let [c, shape, _] = self.g.cur;
+        scaled(c, hard_knee(x / c, 0.2 * shape))
     }
 }
 
@@ -583,7 +442,6 @@ fn soft_core(u: f64, s: f64) -> Pt {
 
 /// Linear up to `t`, then `soft_core`'s algebraic knee rising towards 1 (the ceiling), slope 1 at
 /// the join. Shape moves `t`: the saturation starts later, the output stays nearer the ceiling.
-#[cfg(test)]
 fn soft_knee(u: f64, t: f64) -> Pt {
     let a = u.abs();
     if a <= t {
@@ -598,6 +456,72 @@ fn soft_knee(u: f64, t: f64) -> Pt {
 /// the first sample at Shape 1.
 fn knee_start(shape: f64) -> f64 {
     0.6 * (1.0 - shape)
+}
+
+/// Soft saturator driven harder above 1.8 kHz (matched emphasis pair), rising towards the ceiling.
+/// Shape softens it (the knee starts 4.4 dB under the ceiling at 0, from the first sample at 1);
+/// Character raises the high-frequency drive (up to +9.5 dB).
+pub struct Ferro {
+    g: Glide,
+    lp: f64,
+    /// Per channel: low-passed input, low-passed output.
+    st: [[f64; 2]; 2],
+}
+
+impl Default for Ferro {
+    fn default() -> Self {
+        let mut s = Self { g: Glide::new([1.0, 0.2, 0.1]), lp: 0.0, st: [[0.0; 2]; 2] };
+        s.set_rate(48_000.0);
+        s
+    }
+}
+
+impl Shaper for Ferro {
+    fn name(&self) -> &'static str {
+        "Magnet"
+    }
+    fn recommended(&self) -> [f64; 2] {
+        [0.2, 0.1]
+    }
+    fn set_rate(&mut self, rate: f64) {
+        self.lp = 1.0 - (-2.0 * std::f64::consts::PI * 1_800.0 / rate).exp();
+        self.g.set_rate(rate, [5.0; 3]);
+        self.st = [[0.0; 2]; 2];
+    }
+    fn set(&mut self, c: f64, s: f64, ch: f64) {
+        self.g.set(c, s, ch);
+    }
+    fn ceiling(&self) -> f64 {
+        self.g.cur[0]
+    }
+    fn moved(&self) -> bool {
+        self.g.moved
+    }
+    fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
+        self.g.tick();
+        let k = 2.0 * self.g.cur[2];
+        let mut out = [0.0; 2];
+        for (c, (st, x)) in self.st.iter_mut().zip(x).enumerate() {
+            out[c] = (1.0 + k) * x - k * st[0];
+            st[0] = ftz(st[0] + self.lp * (x - st[0]));
+        }
+        out
+    }
+    fn curve(&self, x: f64) -> Pt {
+        let [c, shape, _] = self.g.cur;
+        scaled(c, soft_knee(x / c, knee_start(shape)))
+    }
+    fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
+        let [c, _, character] = self.g.cur;
+        let k = 2.0 * character;
+        let mut out = [0.0; 2];
+        for (ch, (st, y)) in self.st.iter_mut().zip(y).enumerate() {
+            let o = (y + k * st[1]) / (1.0 + k);
+            st[1] = ftz(st[1] + self.lp * (o - st[1]));
+            out[ch] = o.clamp(-c, c);
+        }
+        out
+    }
 }
 
 /// Constants of `soft_knee` for one Shape bit pattern.
@@ -623,110 +547,6 @@ impl SoftKnee {
         }
         let k = soft_core((a - self.t) / self.w, 1.0);
         Pt { f: u.signum() * (self.t + self.w * k.f), big_f: self.half_t2 + self.t * (a - self.t) + self.w2 * k.big_f, df: k.df }
-    }
-}
-
-/// Soft saturator driven harder above 1.8 kHz (matched emphasis pair), rising towards the ceiling.
-/// Shape softens it (the knee starts 4.4 dB under the ceiling at 0, from the first sample at 1);
-/// Character raises the high-frequency drive (up to +9.5 dB).
-pub struct Ferro {
-    g: Glide,
-    lp: f64,
-    /// Per channel: low-passed input, low-passed output.
-    st: [[f64; 2]; 2],
-    /// Constants of `pre`, `curve` and `post` for the exact settings bits they were made from.
-    held: FerroHeld,
-}
-
-/// Constants of Magnet's stages and curve for one set of `[c, shape, character]` bits.
-#[derive(Default)]
-struct FerroHeld {
-    key: [u64; 3],
-    c: f64,
-    c2: f64,
-    k: f64,
-    one_k: f64,
-    knee: SoftKnee,
-}
-
-impl FerroHeld {
-    fn new(c: f64, shape: f64, character: f64) -> Self {
-        let k = 2.0 * character;
-        Self { key: [c.to_bits(), shape.to_bits(), character.to_bits()], c, c2: c * c, k, one_k: 1.0 + k, knee: SoftKnee::new(shape) }
-    }
-}
-
-impl Default for Ferro {
-    fn default() -> Self {
-        let mut s = Self {
-            g: Glide::new([1.0, 0.2, 0.1]),
-            lp: 0.0,
-            st: [[0.0; 2]; 2],
-            held: FerroHeld { key: [u64::MAX; 3], ..Default::default() },
-        };
-        s.set_rate(48_000.0);
-        s
-    }
-}
-
-impl Ferro {
-    fn sync(&mut self) {
-        let [c, shape, character] = self.g.cur;
-        let key = [c.to_bits(), shape.to_bits(), character.to_bits()];
-        if self.held.key != key {
-            self.held = FerroHeld::new(c, shape, character);
-        }
-    }
-}
-
-impl Shaper for Ferro {
-    fn name(&self) -> &'static str {
-        "Magnet"
-    }
-    fn recommended(&self) -> [f64; 2] {
-        [0.2, 0.1]
-    }
-    fn set_rate(&mut self, rate: f64) {
-        self.lp = 1.0 - (-2.0 * std::f64::consts::PI * 1_800.0 / rate).exp();
-        self.g.set_rate(rate, [5.0; 3]);
-        self.st = [[0.0; 2]; 2];
-        self.sync();
-    }
-    fn set(&mut self, c: f64, s: f64, ch: f64) {
-        self.g.set(c, s, ch);
-        self.sync();
-    }
-    fn ceiling(&self) -> f64 {
-        self.g.cur[0]
-    }
-    fn moved(&self) -> bool {
-        self.g.moved
-    }
-    fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        if self.g.tick() {
-            self.sync();
-        }
-        let (k, one_k) = (self.held.k, self.held.one_k);
-        let mut out = [0.0; 2];
-        for (c, (st, x)) in self.st.iter_mut().zip(x).enumerate() {
-            out[c] = one_k * x - k * st[0];
-            st[0] = ftz(st[0] + self.lp * (x - st[0]));
-        }
-        out
-    }
-    fn curve(&self, x: f64) -> Pt {
-        let h = &self.held;
-        scaled_c2(h.c, h.c2, h.knee.at(x / h.c))
-    }
-    fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
-        let (c, k, one_k) = (self.held.c, self.held.k, self.held.one_k);
-        let mut out = [0.0; 2];
-        for (ch, (st, y)) in self.st.iter_mut().zip(y).enumerate() {
-            let o = (y + k * st[1]) / one_k;
-            st[1] = ftz(st[1] + self.lp * (o - st[1]));
-            out[ch] = o.clamp(-c, c);
-        }
-        out
     }
 }
 
@@ -878,37 +698,21 @@ mod tests {
     }
 
     #[test]
-    fn held_constants_match_the_plain_curves_bit_for_bit() {
+    fn held_constants_match_the_plain_volt_curve_bit_for_bit() {
         let bits = |p: Pt| (p.f.to_bits(), p.big_f.to_bits(), p.df.to_bits());
-        let mut honey = ExpKnee::default();
-        let mut flint = Hard::default();
-        let mut magnet = Ferro::default();
         let mut volt = Rail::default();
         for (c, shape, ch) in [(0.7, 0.0, 0.0), (0.35, 0.37, 0.81), (1.0, 1.0, 1.0), (0.01, 0.2, 0.5)] {
-            for s in [&mut honey as &mut dyn Shaper, &mut flint, &mut magnet, &mut volt] {
-                s.set_rate(48_000.0);
-                s.set(c, shape, ch);
-                let _ = s.pre([0.0, 0.0]);
-            }
-            honey.set(c * 0.8, 1.0 - shape, 1.0 - ch);
-            flint.set(c * 0.8, 1.0 - shape, 1.0 - ch);
-            magnet.set(c * 0.8, 1.0 - shape, 1.0 - ch);
+            volt.set_rate(48_000.0);
+            volt.set(c, shape, ch);
+            let _ = volt.pre([0.0, 0.0]);
             volt.set(c * 0.8, 1.0 - shape, 1.0 - ch);
             for step in 0..400 {
-                let _ = (honey.pre([0.0, 0.0]), flint.pre([0.0, 0.0]), magnet.pre([0.0, 0.0]), volt.pre([0.0, 0.0]));
-                let [hc, hs, hm] = honey.g.cur;
-                let [fc, fs, _] = flint.g.cur;
-                let [mc, ms, mch] = magnet.g.cur;
+                let _ = volt.pre([0.0, 0.0]);
                 let [vc, vs, vch] = volt.g.cur;
-                assert_eq!(magnet.held.k.to_bits(), (2.0 * mch).to_bits());
-                assert_eq!(magnet.held.one_k.to_bits(), (1.0 + 2.0 * mch).to_bits());
                 assert_eq!(volt.held.release.to_bits(), (-1.0 / (volt.rate * (0.03 - 0.028 * vch))).exp().to_bits());
                 assert_eq!(volt.held.slew.to_bits(), (2.0 * std::f64::consts::PI * (8_000.0 + 72_000.0 * vch) / volt.rate * vc).to_bits());
                 for i in -25..=25 {
                     let u = i as f64 * 0.1;
-                    assert_eq!(bits(honey.curve(u)), bits(scaled(hc, exp_knee(u / hc, 0.10 + 0.85 * hs, hm))), "Honey at {u} step {step}");
-                    assert_eq!(bits(flint.curve(u)), bits(scaled(fc, hard_knee(u / fc, 0.2 * fs))), "Flint at {u} step {step}");
-                    assert_eq!(bits(magnet.curve(u)), bits(scaled(mc, soft_knee(u / mc, knee_start(ms)))), "Magnet at {u} step {step}");
                     assert_eq!(bits(volt.curve(u)), bits(scaled(vc, soft_knee(u / vc, knee_start(vs)))), "Volt at {u} step {step}");
                 }
             }
