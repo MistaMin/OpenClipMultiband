@@ -136,6 +136,9 @@ impl Shaper for ExpKnee {
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
     }
+    fn moved(&self) -> bool {
+        self.g.moved
+    }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         self.g.tick();
         self.sync();
@@ -253,6 +256,9 @@ impl Shaper for Hard {
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
+    }
+    fn moved(&self) -> bool {
+        self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         self.g.tick();
@@ -373,6 +379,9 @@ impl Shaper for SmoothClip {
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
+    }
+    fn moved(&self) -> bool {
+        self.g.moved
     }
     fn latency(&self) -> usize {
         HILBERT + 2 * self.k - 2
@@ -510,6 +519,9 @@ impl Shaper for ToneClip {
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
+    }
+    fn moved(&self) -> bool {
+        self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         if self.g.tick() {
@@ -684,6 +696,9 @@ impl Shaper for Ferro {
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
     }
+    fn moved(&self) -> bool {
+        self.g.moved
+    }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         self.g.tick();
         self.sync();
@@ -784,6 +799,9 @@ impl Shaper for Rail {
     }
     fn ceiling(&self) -> f64 {
         self.g.cur[0]
+    }
+    fn moved(&self) -> bool {
+        self.g.moved
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         self.g.tick();
