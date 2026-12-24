@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 pub mod analyser;
+pub mod fast;
 pub mod history;
 pub mod kit;
 #[cfg(target_os = "macos")]
@@ -32,7 +33,7 @@ use std::sync::Arc;
 use openplugin::core::editor::{AccessAction, AccessNode, AccessRange, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip};
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
 use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
-use openplugin::dri::{ControlSet, SceneCanvas};
+use openplugin::dri::ControlSet;
 
 use crate::crossover::{FREQ_MAX, FREQ_MIN};
 use crate::shared::{HistCol, Shared, HIST_LANES};
@@ -298,7 +299,7 @@ pub struct ClipEditor {
     xover_moved: bool,
     modifiers: Modifiers,
     keys_active: bool,
-    canvas: SceneCanvas,
+    canvas: fast::Canvas,
     damage: DamageTracker,
     /// The open Algorithm or Anti-Alias list.
     popover: Option<kit::Popover>,
@@ -335,7 +336,7 @@ impl ClipEditor {
             xover_moved: false,
             modifiers: Modifiers::NONE,
             keys_active: true,
-            canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
+            canvas: fast::Canvas::new(WIDTH as f32, HEIGHT as f32),
             damage: DamageTracker::new(),
             popover: None,
             popped: false,
