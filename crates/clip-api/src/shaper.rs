@@ -425,7 +425,7 @@ impl Up {
             let j = j * LANES;
             let e = fir(&self.g, &self.x, t + j);
             let o = &self.x[mid + j..mid + j + LANES];
-            for ((d, e), o) in out.chunks_exact_mut(2).zip(e).zip(o) {
+            for ((d, e), o) in out.as_chunks_mut::<2>().0.iter_mut().zip(e).zip(o) {
                 (d[0], d[1]) = (e, *o);
             }
         }
@@ -454,7 +454,7 @@ impl Down {
     /// `x` holds (even, odd) input pairs; `out` gets one output per pair, half as many samples.
     fn run(&mut self, x: &[f32], out: &mut [f32]) {
         let (t, n) = (self.g.len() - 1, x.len() / 2);
-        for ((x, e), o) in x.chunks_exact(2).zip(&mut self.even[t..]).zip(&mut self.odd[t..]) {
+        for ((x, e), o) in x.as_chunks::<2>().0.iter().zip(&mut self.even[t..]).zip(&mut self.odd[t..]) {
             (*e, *o) = (x[0], x[1]);
         }
         let mid = t - self.g.len() / 2;
