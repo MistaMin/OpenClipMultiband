@@ -24,7 +24,7 @@ mod ui;
 
 use std::sync::{Arc, LazyLock};
 
-use clip::{Clipper, Delay};
+use clip::{peak, steady, Clipper, Delay};
 use clip::{AA_LABELS, OS_LABELS};
 use crossover::{Crossover, Slope, DEFAULT_FREQS, FREQ_MAX, FREQ_MIN, SLOPE_LABELS};
 use olm_api::Module;
@@ -476,14 +476,17 @@ impl OpenClipMultiband {
         }
         self.autogain.feed_raw(left, right);
 
-        let mut peak_in = [0.0f32; 2];
-        for i in 0..n {
-            self.in_gain += (self.in_gain_target - self.in_gain) * self.smooth;
-            left[i] *= self.in_gain;
-            right[i] *= self.in_gain;
-            peak_in[0] = peak_in[0].max(left[i].abs());
-            peak_in[1] = peak_in[1].max(right[i].abs());
+        if steady(self.in_gain, self.in_gain_target, self.smooth) {
+            let g = self.in_gain;
+            left.iter_mut().chain(right.iter_mut()).for_each(|v| *v *= g);
+        } else {
+            for i in 0..n {
+                self.in_gain += (self.in_gain_target - self.in_gain) * self.smooth;
+                left[i] *= self.in_gain;
+                right[i] *= self.in_gain;
+            }
         }
+        let peak_in = [peak(left), peak(right)];
 
         // Split into 1..=6 bands plus the matched all-pass full-band reference.
         let [ref_l, ref_r] = &mut self.ref_raw;
@@ -556,7 +559,38 @@ impl OpenClipMultiband {
             let byp_target = if band.bypass { 1.0 } else { 0.0 };
             let mut band_peak = 0.0f32;
             let drive = db_to_gain(Self::band_settings(&self.values, b)[0]);
-            let (hin, hout) = (&mut self.hist_in[1 + b], &mut self.hist_out[1 + b]);
+            let (hin, hout) = (&mut self.hist_in[1 + b][..n], &mut self.hist_out[1 + b][..n]);
+            if steady(band.gain, band.gain_target, smooth) && steady(band.aud, aud_target, smooth) && band.bypass_fade == byp_target {
+                band.dry_band[0].run(&mut self.band_dry[0][..n], lat);
+                band.dry_band[1].run(&mut self.band_dry[1][..n], lat);
+                let (dl, dr) = (&self.band_dry[0][..n], &self.band_dry[1][..n]);
+                let k = if skip { 1.0 } else { drive };
+                for (h, (l, r)) in hin.iter_mut().zip(dl.iter().zip(dr.iter())) {
+                    *h = 0.5 * (l + r) * k;
+                }
+                if skip {
+                    hout.copy_from_slice(hin);
+                } else {
+                    for (h, (l, r)) in hout.iter_mut().zip(bl.iter().zip(br.iter())) {
+                        *h = 0.5 * (l + r);
+                    }
+                }
+                let (gain, aud, fade) = (band.gain, band.aud, band.bypass_fade);
+                for ((x, d), sum) in [(&mut *bl, dl), (&mut *br, dr)].into_iter().zip(&mut self.sum) {
+                    if skip {
+                        x.iter_mut().zip(d).for_each(|(x, d)| *x = *d * aud);
+                    } else {
+                        x.iter_mut().zip(d).for_each(|(x, d)| {
+                            let a = *x * gain;
+                            *x = (a + (*d - a) * fade) * aud;
+                        });
+                    }
+                    band_peak = band_peak.max(peak(x));
+                    sum[..n].iter_mut().zip(x.iter()).for_each(|(s, x)| *s += x);
+                }
+                self.shared.band_summary(b, if skip { 0.0 } else { clip_db }, lin_to_db(band_peak));
+                continue;
+            }
             for i in 0..n {
                 let dry_l = band.dry_band[0].push(self.band_dry[0][i], lat);
                 let dry_r = band.dry_band[1].push(self.band_dry[1][i], lat);
@@ -582,14 +616,25 @@ impl OpenClipMultiband {
         }
 
         // Single <-> Multi, then Dry <-> Wet.
-        for i in 0..n {
-            self.blend += (self.blend_target - self.blend) * smooth;
-            self.mix += (self.mix_target - self.mix) * smooth;
+        if steady(self.blend, self.blend_target, smooth) && steady(self.mix, self.mix_target, smooth) {
+            let (blend, mix) = (self.blend, self.mix);
             for (c, out) in [&mut *left, &mut *right].into_iter().enumerate() {
-                let single = self.single_buf[c][i];
-                let wet = single + (self.sum[c][i] - single) * self.blend;
-                let dry = self.dry_buf[c][i];
-                out[i] = dry + (wet - dry) * self.mix;
+                let (single, sum, dry) = (&self.single_buf[c][..n], &self.sum[c][..n], &self.dry_buf[c][..n]);
+                for (((o, single), sum), dry) in out.iter_mut().zip(single).zip(sum).zip(dry) {
+                    let wet = single + (sum - single) * blend;
+                    *o = dry + (wet - dry) * mix;
+                }
+            }
+        } else {
+            for i in 0..n {
+                self.blend += (self.blend_target - self.blend) * smooth;
+                self.mix += (self.mix_target - self.mix) * smooth;
+                for (c, out) in [&mut *left, &mut *right].into_iter().enumerate() {
+                    let single = self.single_buf[c][i];
+                    let wet = single + (self.sum[c][i] - single) * self.blend;
+                    let dry = self.dry_buf[c][i];
+                    out[i] = dry + (wet - dry) * self.mix;
+                }
             }
         }
 
@@ -604,57 +649,73 @@ impl OpenClipMultiband {
             self.out_clip.process(left, right);
         }
         let target = if self.out_on { 1.0 } else { 0.0 };
-        for i in 0..n {
-            let dl = self.out_dry[0].push(self.sum[0][i], out_lat);
-            let dr = self.out_dry[1].push(self.sum[1][i], out_lat);
-            if self.out_fade != target {
-                self.out_fade = if self.out_fade < target { (self.out_fade + step).min(1.0) } else { (self.out_fade - step).max(0.0) };
-            }
-            if self.out_fade < 1.0 {
-                left[i] = dl + (left[i] - dl) * self.out_fade;
-                right[i] = dr + (right[i] - dr) * self.out_fade;
-            }
+        for c in 0..2 {
+            self.out_dry[c].run(&mut self.sum[c][..n], out_lat);
             // Delta and spectrum reference: the dry twin, through the same output delay.
-            self.pre[0][i] = self.pre_delay[0].push(self.dry_buf[0][i], out_lat);
-            self.pre[1][i] = self.pre_delay[1].push(self.dry_buf[1][i], out_lat);
+            self.pre[c][..n].copy_from_slice(&self.dry_buf[c][..n]);
+            self.pre_delay[c].run(&mut self.pre[c][..n], out_lat);
+        }
+        if self.out_fade != target || self.out_fade < 1.0 {
+            for i in 0..n {
+                let (dl, dr) = (self.sum[0][i], self.sum[1][i]);
+                if self.out_fade != target {
+                    self.out_fade = if self.out_fade < target { (self.out_fade + step).min(1.0) } else { (self.out_fade - step).max(0.0) };
+                }
+                if self.out_fade < 1.0 {
+                    left[i] = dl + (left[i] - dl) * self.out_fade;
+                    right[i] = dr + (right[i] - dr) * self.out_fade;
+                }
+            }
         }
         let (g, d) = red(&self.out_clip, &mut self.view);
         self.shared.output_clip(g, d, self.out_on);
 
         self.shared.push_taps([&self.pre[0][..n], &self.pre[1][..n]], [left, right]);
-        for i in 0..n {
-            self.hist_in[0][i] = 0.5 * (self.pre[0][i] + self.pre[1][i]);
-            self.hist_out[0][i] = 0.5 * (left[i] + right[i]);
-        }
+        let [pl, pr] = &self.pre;
+        self.hist_in[0][..n].iter_mut().zip(pl.iter().zip(pr)).for_each(|(h, (l, r))| *h = 0.5 * (l + r));
+        self.hist_out[0][..n].iter_mut().zip(left.iter().zip(right.iter())).for_each(|(h, (l, r))| *h = 0.5 * (l + r));
         self.gather_history(n);
 
-        let mut peak_out = [0.0f32; 2];
         let dip_to = if self.topology_pending() { 0.0 } else { 1.0 };
         let delta_to = if self.delta { 1.0 } else { 0.0 };
-        for i in 0..n {
-            self.out_gain += (self.out_gain_target - self.out_gain) * smooth;
-            if self.dip != dip_to {
-                self.dip = if self.dip < dip_to { (self.dip + self.dip_step).min(1.0) } else { (self.dip - self.dip_step).max(0.0) };
-            }
+        if steady(self.out_gain, self.out_gain_target, smooth) && self.dip == dip_to {
             let g = self.out_gain * self.dip;
-            left[i] *= g;
-            right[i] *= g;
-            peak_out[0] = peak_out[0].max(left[i].abs());
-            peak_out[1] = peak_out[1].max(right[i].abs());
+            left.iter_mut().chain(right.iter_mut()).for_each(|v| *v *= g);
             // Keep g so Delta scales the reference identically, sample by sample.
-            self.sum[0][i] = g;
+            self.sum[0][..n].fill(g);
+        } else {
+            for i in 0..n {
+                self.out_gain += (self.out_gain_target - self.out_gain) * smooth;
+                if self.dip != dip_to {
+                    self.dip = if self.dip < dip_to { (self.dip + self.dip_step).min(1.0) } else { (self.dip - self.dip_step).max(0.0) };
+                }
+                let g = self.out_gain * self.dip;
+                left[i] *= g;
+                right[i] *= g;
+                // Keep g so Delta scales the reference identically, sample by sample.
+                self.sum[0][i] = g;
+            }
         }
-        self.shared.peaks(peak_in, peak_out);
+        self.shared.peaks(peak_in, [peak(left), peak(right)]);
         self.autogain.feed_out(left, right);
 
         if self.delta_mix != 0.0 || delta_to != 0.0 {
-            for i in 0..n {
-                if self.delta_mix != delta_to {
-                    self.delta_mix = if self.delta_mix < delta_to { (self.delta_mix + self.delta_step).min(1.0) } else { (self.delta_mix - self.delta_step).max(0.0) };
+            if self.delta_mix == delta_to {
+                let mix = self.delta_mix;
+                for i in 0..n {
+                    let m = mix * self.sum[0][i];
+                    left[i] -= m * self.pre[0][i];
+                    right[i] -= m * self.pre[1][i];
                 }
-                let m = self.delta_mix * self.sum[0][i];
-                left[i] -= m * self.pre[0][i];
-                right[i] -= m * self.pre[1][i];
+            } else {
+                for i in 0..n {
+                    if self.delta_mix != delta_to {
+                        self.delta_mix = if self.delta_mix < delta_to { (self.delta_mix + self.delta_step).min(1.0) } else { (self.delta_mix - self.delta_step).max(0.0) };
+                    }
+                    let m = self.delta_mix * self.sum[0][i];
+                    left[i] -= m * self.pre[0][i];
+                    right[i] -= m * self.pre[1][i];
+                }
             }
         }
         self.autogain.apply(left, right);
@@ -1378,6 +1439,84 @@ mod tests {
             block(&mut p, &mut l, &mut r);
             assert_eq!((at_prepare, at_reset), (p.latency(), p.latency()), "rate {rate} aa {aa} os {os} zero {zero}");
         }
+    }
+
+    /// The constant block passes of `run` must equal the plain per-sample loops bit for bit
+    /// while their smoothers stand still.
+    #[test]
+    fn steady_block_passes_match_per_sample() {
+        let smooth = 0.25f32;
+        // One more step rounds away, so these values stand still without equalling their targets.
+        let up2 = |x: f32| f32::from_bits(x.to_bits() + 2);
+        let (gain, gain_to) = (1.0f32, up2(1.0));
+        let (aud, aud_to) = (0.5f32, up2(0.5));
+        assert!(steady(gain, gain_to, smooth) && steady(aud, aud_to, smooth));
+        let n = 70;
+        let bl: Vec<f32> = (0..n).map(|i| ((i * 37) % 101) as f32 / 50.0 - 1.0).collect();
+        let br: Vec<f32> = (0..n).map(|i| ((i * 53) % 97) as f32 / 40.0 - 1.2).collect();
+        let dl: Vec<f32> = (0..n).map(|i| ((i * 29) % 83) as f32 / 60.0 - 0.7).collect();
+        let dr: Vec<f32> = (0..n).map(|i| ((i * 61) % 79) as f32 / 30.0 - 1.3).collect();
+        let (mut g, mut a) = (gain, aud);
+        let (mut hin, mut hout) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let (mut pl, mut pr) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut peak_plain = 0.0f32;
+        for i in 0..n {
+            hin[i] = 0.5 * (dl[i] + dr[i]) * gain;
+            hout[i] = 0.5 * (bl[i] + br[i]);
+            g += (gain_to - g) * smooth;
+            a += (aud_to - a) * smooth;
+            let al = bl[i] * g;
+            let ar = br[i] * g;
+            let wl = (al + (dl[i] - al) * 0.25) * a;
+            let wr = (ar + (dr[i] - ar) * 0.25) * a;
+            peak_plain = peak_plain.max(wl.abs()).max(wr.abs());
+            pl[i] = wl;
+            pr[i] = wr;
+        }
+        let mut hin2 = vec![0.0f32; n];
+        let mut hout2 = vec![0.0f32; n];
+        for (h, (l, r)) in hin2.iter_mut().zip(dl.iter().zip(dr.iter())) {
+            *h = 0.5 * (l + r) * gain;
+        }
+        for (h, (l, r)) in hout2.iter_mut().zip(bl.iter().zip(br.iter())) {
+            *h = 0.5 * (l + r);
+        }
+        let (mut pl2, mut pr2) = (bl.clone(), br.clone());
+        for (x, d) in [(&mut pl2, &dl), (&mut pr2, &dr)] {
+            x.iter_mut().zip(d).for_each(|(x, d)| {
+                let al = *x * gain;
+                *x = (al + (*d - al) * 0.25) * aud;
+            });
+        }
+        let peak_block = peak(&pl2).max(peak(&pr2));
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(bits(&hin, &hin2) && bits(&hout, &hout2) && bits(&pl, &pl2) && bits(&pr, &pr2));
+        assert_eq!(peak_plain.to_bits(), peak_block.to_bits());
+        // Blend/mix: a steady smoother is one constant over the whole block.
+        let (blend, mix) = (0.5f32, 0.25f32);
+        let (blend_to, mix_to) = (up2(blend), up2(mix));
+        assert!(steady(blend, blend_to, smooth) && steady(mix, mix_to, smooth));
+        let single: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).sin()).collect();
+        let dry: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).cos()).collect();
+        let sum: Vec<f32> = (0..n).map(|i| (i as f32 * 0.13).sin() * 0.5).collect();
+        let (mut b, mut m) = (blend, mix);
+        let mut plain = vec![0.0f32; n];
+        for i in 0..n {
+            b += (blend_to - b) * smooth;
+            m += (mix_to - m) * smooth;
+            let wet = single[i] + (sum[i] - single[i]) * b;
+            plain[i] = dry[i] + (wet - dry[i]) * m;
+        }
+        let fast: Vec<f32> = single
+            .iter()
+            .zip(&sum)
+            .zip(&dry)
+            .map(|((s, u), d)| {
+                let wet = s + (u - s) * blend;
+                d + (wet - d) * mix
+            })
+            .collect();
+        assert!(bits(&plain, &fast));
     }
 
     /// Writes docs/PARAMETERS.md for the manual.
