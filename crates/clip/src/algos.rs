@@ -151,6 +151,8 @@ pub struct SmoothClip {
     sum1: u64,
     sum2: u64,
     hil: [f64; HILBERT.div_ceil(2)],
+    /// Settings bits, and the knee start and recovery they give.
+    held: ([u64; 3], f64, f64),
 }
 
 impl Default for SmoothClip {
@@ -179,6 +181,7 @@ impl Default for SmoothClip {
             sum1: 0,
             sum2: 0,
             hil,
+            held: ([u64::MAX; 3], 0.0, 0.0),
         };
         s.alloc(48_000.0);
         s.set_rate(48_000.0);
@@ -210,6 +213,7 @@ impl Shaper for SmoothClip {
     }
     fn set_rate(&mut self, rate: f64) {
         self.rate = rate;
+        self.held.0 = [u64::MAX; 3];
         self.k = Self::box_len(rate).min(self.box1.len());
         self.mask = (HILBERT + 2 * self.k).next_power_of_two().min(self.x[0].len()) - 1;
         self.g.set_rate(rate, [5.0; 3]);
@@ -234,11 +238,15 @@ impl Shaper for SmoothClip {
         HILBERT + 2 * self.k - 2
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
-        self.g.tick();
-        let [c, shape, character] = self.g.cur;
-        let t = c * 10f64.powf(-KNEE_DB * shape / 20.0);
-        let tau = RELEASE_MS * 1e-3 * character * self.rate;
-        let alpha = if tau > 1e-3 { (-1.0 / tau).exp() } else { 0.0 };
+        let moved = self.g.tick();
+        let cur = self.g.cur;
+        let [c, shape, character] = cur;
+        let bits = cur.map(f64::to_bits);
+        if moved || self.held.0 != bits {
+            let tau = RELEASE_MS * 1e-3 * character * self.rate;
+            self.held = (bits, c * 10f64.powf(-KNEE_DB * shape / 20.0), if tau > 1e-3 { (-1.0 / tau).exp() } else { 0.0 });
+        }
+        let (_, t, alpha) = self.held;
         let (k, m, w) = (self.k, self.mask, 2 * self.k - 1);
         let n = self.n;
         self.x[0][n & m] = x[0];
@@ -295,6 +303,103 @@ impl Shaper for SmoothClip {
     fn curve(&self, x: f64) -> Pt {
         let c = self.g.cur[0];
         scaled(c, hard_knee(x / c, 0.0))
+    }
+}
+
+#[cfg(test)]
+mod ghost_tests {
+    use super::*;
+
+    fn plain_pre(s: &mut SmoothClip, x: [f64; 2]) -> [f64; 2] {
+        s.g.tick();
+        let [c, shape, character] = s.g.cur;
+        let t = c * 10f64.powf(-KNEE_DB * shape / 20.0);
+        let tau = RELEASE_MS * 1e-3 * character * s.rate;
+        let alpha = if tau > 1e-3 { (-1.0 / tau).exp() } else { 0.0 };
+        let (k, m, w) = (s.k, s.mask, 2 * s.k - 1);
+        let n = s.n;
+        s.x[0][n & m] = x[0];
+        s.x[1][n & m] = x[1];
+        let mut env2: f64 = 0.0;
+        for xs in &s.x {
+            let mid = xs[n.wrapping_sub(HILBERT) & m];
+            let mut h = 0.0;
+            for (j, cj) in s.hil.iter().enumerate() {
+                let o = 2 * j + 1;
+                h += cj * (xs[n.wrapping_sub(HILBERT + o) & m] - xs[n.wrapping_sub(HILBERT - o) & m]);
+            }
+            env2 = env2.max(mid * mid + h * h);
+        }
+        let g = if env2 > 1e-30 {
+            let e = env2.sqrt();
+            if e <= t {
+                1.0
+            } else {
+                let span = c - t;
+                (if span < 1e-9 { c } else { t + span * ((e - t) / span).tanh() }) / e
+            }
+        } else {
+            1.0
+        };
+        while s.tail != s.head && s.dq_g[(s.tail - 1) & m] >= g {
+            s.tail -= 1;
+        }
+        s.dq_t[s.tail & m] = n;
+        s.dq_g[s.tail & m] = g;
+        s.tail += 1;
+        while n - s.dq_t[s.head & m] >= w {
+            s.head += 1;
+        }
+        let gmin = s.dq_g[s.head & m];
+        s.rel = if gmin < s.rel { gmin } else { s.rel + (1.0 - alpha) * (gmin - s.rel) };
+        let q = (s.rel * ONE) as u64;
+        s.sum1 = s.sum1 + q - s.box1[s.bi];
+        s.box1[s.bi] = q;
+        s.sum2 = s.sum2 + s.sum1 - s.box2[s.bi];
+        s.box2[s.bi] = s.sum1;
+        s.bi = if s.bi + 1 == k { 0 } else { s.bi + 1 };
+        let sc = s.sum2 as f64 / (ONE * (k * k) as f64);
+        let d = s.latency();
+        s.n = n + 1;
+        [s.x[0][n.wrapping_sub(d) & m] * sc, s.x[1][n.wrapping_sub(d) & m] * sc]
+    }
+
+    #[test]
+    fn optimized_pre_matches_the_plain_one_bit_for_bit() {
+        let mut fast = SmoothClip::default();
+        let mut plain = SmoothClip::default();
+        fast.set(0.8, 0.4, 0.6);
+        plain.set(0.8, 0.4, 0.6);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        };
+        for i in 0..4000 {
+            match i {
+                500 => {
+                    fast.set(0.6, 0.9, 0.2);
+                    plain.set(0.6, 0.9, 0.2);
+                }
+                1500 => {
+                    fast.set_rate(96_000.0);
+                    plain.set_rate(96_000.0);
+                }
+                2000 => {
+                    fast.set(0.9, 0.1, 0.8);
+                    plain.set(0.9, 0.1, 0.8);
+                }
+                2500 => {
+                    fast.set_rate(44_100.0);
+                    plain.set_rate(44_100.0);
+                }
+                _ => {}
+            }
+            let x = [next() * 1.5, next() * 1.5];
+            let a = fast.pre(x);
+            let b = plain_pre(&mut plain, x);
+            assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "sample {i}");
+        }
     }
 }
 
