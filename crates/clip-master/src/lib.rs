@@ -700,7 +700,7 @@ mod lanes_test {
         let translated = std::process::Command::new("sysctl")
             .args(["-n", "sysctl.proc_translated"])
             .output()
-            .is_some_and(|o| o.status.success() && o.stdout == b"1\n");
+            .is_ok_and(|o| o.status.success() && o.stdout == b"1\n");
         if !translated && !std::is_x86_feature_detected!("fma") {
             return;
         }
