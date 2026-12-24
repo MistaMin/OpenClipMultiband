@@ -51,8 +51,7 @@ fn pairs<const M: usize>(acc: &mut [f32; LANES], x: &[f32], taps: &[f32; M], a: 
     }
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
-#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[inline(never)]
 fn pairs_out<const M: usize>(
     acc: &mut [f32; LANES],
     x: &[f32],
@@ -95,7 +94,7 @@ struct Decimator<const CAP: usize> {
 }
 impl<const CAP: usize> Decimator<CAP> {
     #[cfg_attr(target_arch = "x86_64", inline(always))]
-    fn apply<const ME: usize, const MO: usize>(
+    fn apply<const FMA: bool, const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
         out: &mut [f32],
@@ -125,8 +124,13 @@ impl<const CAP: usize> Decimator<CAP> {
             for j in 0..LANES {
                 y[j] = centre * cwin[j];
             }
-            pairs_out(&mut y, ewin, even, m - 1, m + 1);
-            pairs_out(&mut y, owin, odd, m - 1, m);
+            if FMA {
+                pairs(&mut y, ewin, even, m - 1, m + 1);
+                pairs(&mut y, owin, odd, m - 1, m);
+            } else {
+                pairs_out(&mut y, ewin, even, m - 1, m + 1);
+                pairs_out(&mut y, owin, odd, m - 1, m);
+            }
             for (o, &v) in out.iter_mut().zip(&y) {
                 *o = v;
             }
@@ -201,8 +205,19 @@ struct Channel {
 }
 
 impl Channel {
-    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn render(
+        &mut self,
+        x: &mut [f32],
+        ctrl: &[FrameSettings],
+        bank: &OutputFilter,
+        probe: &PeakDetector,
+        peak: &mut [f32],
+    ) {
+        self.render_body::<false>(x, ctrl, bank, probe, peak);
+    }
+
+    #[inline(always)]
+    fn render_body<const FMA: bool>(
         &mut self,
         x: &mut [f32],
         ctrl: &[FrameSettings],
@@ -239,11 +254,17 @@ impl Channel {
             }
         }
         self.intervals.finish(9, 8 * n);
-        self.top_down.apply(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
+        self.top_down
+            .apply::<FMA, _, _>(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
         self.inner_down
-            .apply(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
-        self.down
-            .apply(x2, &mut self.audio.samples[31..31 + n], bank.centre, &bank.even, &bank.odd);
+            .apply::<FMA, _, _>(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
+        self.down.apply::<FMA, _, _>(
+            x2,
+            &mut self.audio.samples[31..31 + n],
+            bank.centre,
+            &bank.even,
+            &bank.odd,
+        );
         probe.detect(&self.audio.samples, peak, &mut self.last_quarter);
         let emit = 31 - FORECAST_DELAY;
         x.copy_from_slice(&self.audio.samples[emit..emit + n]);
@@ -472,7 +493,7 @@ impl ClipEngine for Master {
             // SAFETY: the checks above prove both instructions are present.
             return unsafe { self.process_fma(l, r) };
         }
-        self.run(l, r);
+        self.run::<false>(l, r);
     }
 }
 
@@ -480,13 +501,13 @@ impl Master {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn process_fma(&mut self, l: &mut [f32], r: &mut [f32]) {
-        self.run(l, r);
+        self.run::<true>(l, r);
     }
 
     // One fused operation has one correctly rounded result, so the instruction and the
     // plain x86_64 library call give the same bits.
     #[inline(always)]
-    fn run(&mut self, l: &mut [f32], r: &mut [f32]) {
+    fn run<const FMA: bool>(&mut self, l: &mut [f32], r: &mut [f32]) {
         if l.is_empty() || r.is_empty() {
             return;
         }
@@ -512,8 +533,25 @@ impl Master {
                 }
             }
             let mut peak = [0.0; TILE];
-            self.ch[0].render(left, &controls, &self.down, &self.probe, &mut peak[..n]);
-            self.ch[1].render(right, &controls, &self.down, &self.probe, &mut peak[..n]);
+            if FMA {
+                self.ch[0].render_body::<true>(
+                    left,
+                    &controls,
+                    &self.down,
+                    &self.probe,
+                    &mut peak[..n],
+                );
+                self.ch[1].render_body::<true>(
+                    right,
+                    &controls,
+                    &self.down,
+                    &self.probe,
+                    &mut peak[..n],
+                );
+            } else {
+                self.ch[0].render(left, &controls, &self.down, &self.probe, &mut peak[..n]);
+                self.ch[1].render(right, &controls, &self.down, &self.probe, &mut peak[..n]);
+            }
             for (((l, r), &p), ctl) in left.iter_mut().zip(right).zip(&peak).zip(&controls) {
                 let gain = self.gain(p, ctl.ceiling, ctl.release);
                 let rail = self.target.ceiling;
@@ -726,11 +764,41 @@ mod lanes_test {
                 v * 3.0
             }
         };
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            1e-30,
+            -1e-30,
+            1e20,
+            -1e20,
+        ];
         for rate in [44_100.0, 48_000.0] {
             for (c, shape, character) in [(0.01, 0.0, 1.0), (0.47, 1.0, 0.0), (1.0, 0.5, 0.5)] {
                 let n = 4096;
-                let left: Vec<f32> = (0..n).map(|_| next()).collect();
-                let right: Vec<f32> = (0..n).map(|_| next()).collect();
+                let mut left: Vec<f32> = (0..n).map(|_| next()).collect();
+                let mut right: Vec<f32> = (0..n).map(|_| next()).collect();
+                for (i, &v) in specials.iter().enumerate() {
+                    let at = 17 * i + 3;
+                    left[at] = v;
+                    right[at + 64] = v;
+                    left[at + 128] = v;
+                    right[at + 128] = v;
+                    left[at + 192] = v;
+                    right[at + 192] = v;
+                    left[at + 256] = 0.0;
+                    right[at + 256] = -0.0;
+                    left[at + 320] = -0.0;
+                    right[at + 320] = 0.0;
+                }
+                for i in 0..64 {
+                    right[i] = left[i];
+                }
                 let setup = || {
                     let mut e = Master::new();
                     e.prepare(rate, 512);
@@ -741,7 +809,7 @@ mod lanes_test {
                 let (mut lp, mut rp) = (left.clone(), right.clone());
                 let (mut lf, mut rf) = (left.clone(), right.clone());
                 let (mut ld, mut rd) = (left, right);
-                plain.run(&mut lp, &mut rp);
+                plain.run::<false>(&mut lp, &mut rp);
                 // SAFETY: Rosetta or the CPU reports FMA, and the check above returned otherwise.
                 unsafe { fused.process_fma(&mut lf, &mut rf) };
                 dispatch.process(&mut ld, &mut rd);
