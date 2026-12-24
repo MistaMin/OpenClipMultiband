@@ -224,51 +224,48 @@ const CLOSE: f64 = 1e-7;
 /// Coefficient of the residual method's first-order all-pass `(1/3 + z^-1) / (1 + z^-1 / 3)`.
 const AP: f64 = 1.0 / 3.0;
 
-/// A trailing moving sum with a fixed capacity and an active length; re-added from its buffer at
-/// every wrap so rounding left by loud values never outlives them.
-struct MovSum {
-    buf: Vec<f64>,
+/// Two cascaded trailing moving sums (triangular weights over `2 len - 1` samples) of four signals
+/// that always move together: left and right power, left and right covariance. Re-added from the
+/// buffer at every wrap so rounding left by loud values never outlives them.
+struct Tri {
+    buf: Vec<[[f64; 4]; 2]>,
     len: usize,
     pos: usize,
-    sum: f64,
+    sum: [[f64; 4]; 2],
 }
-
-impl MovSum {
-    fn new(cap: usize) -> Self {
-        Self { buf: vec![0.0; cap.max(1)], len: 1, pos: 0, sum: 0.0 }
-    }
-    fn restart(&mut self, len: usize) {
-        self.len = len.clamp(1, self.buf.len());
-        self.buf[..self.len].fill(0.0);
-        self.pos = 0;
-        self.sum = 0.0;
-    }
-    fn push(&mut self, v: f64) -> f64 {
-        self.sum += v - self.buf[self.pos];
-        self.buf[self.pos] = v;
-        self.pos += 1;
-        if self.pos >= self.len {
-            self.pos = 0;
-            self.sum = self.buf[..self.len].iter().sum();
-        }
-        self.sum
-    }
-}
-
-/// Two cascaded moving sums: triangular weights over `2 len - 1` samples.
-struct Tri(MovSum, MovSum);
 
 impl Tri {
     fn new(cap: usize) -> Self {
-        Self(MovSum::new(cap), MovSum::new(cap))
+        Self { buf: vec![[[0.0; 4]; 2]; cap.max(1)], len: 1, pos: 0, sum: [[0.0; 4]; 2] }
     }
     fn restart(&mut self, len: usize) {
-        self.0.restart(len);
-        self.1.restart(len);
+        self.len = len.clamp(1, self.buf.len());
+        self.buf[..self.len].fill([[0.0; 4]; 2]);
+        self.pos = 0;
+        self.sum = [[0.0; 4]; 2];
     }
-    fn push(&mut self, v: f64) -> f64 {
-        let s = self.0.push(v);
-        self.1.push(s)
+    #[inline(always)]
+    fn push(&mut self, mut v: [f64; 4]) -> [f64; 4] {
+        let at = self.pos;
+        self.pos = if at + 1 >= self.len { 0 } else { at + 1 };
+        for stage in 0..2 {
+            let (sum, old) = (&mut self.sum[stage], &mut self.buf[at][stage]);
+            for c in 0..4 {
+                sum[c] += v[c] - old[c];
+            }
+            old.copy_from_slice(&v);
+            if self.pos == 0 {
+                // From -0.0, as `Iterator::sum` starts.
+                *sum = [-0.0; 4];
+                for b in &self.buf[..self.len] {
+                    for c in 0..4 {
+                        sum[c] += b[stage][c];
+                    }
+                }
+            }
+            v = *sum;
+        }
+        v
     }
 }
 
@@ -282,18 +279,11 @@ struct AaChan {
     ap_y1: f64,
     /// Adaptive method's smoothed statistics: dx^2, dx df, d2^2, f' d2^2.
     s: [f64; 4],
-    p: Tri,
-    c: Tri,
 }
 
 impl AaChan {
-    fn new(cap: usize) -> Self {
-        Self { x1: 0.0, x2: 0.0, p1: Pt::default(), seg1: 0.0, ap_x1: 0.0, ap_y1: 0.0, s: [0.0; 4], p: Tri::new(cap), c: Tri::new(cap) }
-    }
-    fn restart(&mut self, len: usize) {
-        (self.x1, self.x2, self.p1, self.seg1, self.ap_x1, self.ap_y1, self.s) = (0.0, 0.0, Pt::default(), 0.0, 0.0, 0.0, [0.0; 4]);
-        self.p.restart(len);
-        self.c.restart(len);
+    fn new() -> Self {
+        Self { x1: 0.0, x2: 0.0, p1: Pt::default(), seg1: 0.0, ap_x1: 0.0, ap_y1: 0.0, s: [0.0; 4] }
     }
 
     /// What the method does to a straight-line curve (the dry twin): Hann-B1 is a one-sample
@@ -325,7 +315,8 @@ impl AaChan {
         let d = x0 - x1;
         let mean = || if d.abs() < CLOSE { curve(0.5 * (x0 + x1)).f } else { (p0.big_f - p1.big_f) / d };
         let y = match aa {
-            Aa::None => p0.f,
+            // Hann-B1 never comes here: it runs in `hann`, both channels at once.
+            Aa::None | Aa::HannB1 => p0.f,
             Aa::Adaptive => {
                 let m = mean();
                 let ap = AP * x0 + self.ap_x1 - AP * self.ap_y1;
@@ -341,19 +332,28 @@ impl AaChan {
                 let rho = 2.0 / 3.0 * (1.0 - 0.25 * sigma).max(0.0).sqrt();
                 m + (gs - rho * (gs - mm)) * (ap - 0.5 * (x0 + x1))
             }
-            Aa::HannB1 => {
-                let m = mean();
-                let pw = self.p.push(d * d);
-                let cw = self.c.push(d * (p0.f - p1.f));
-                let k = ((cw + EPS) / (pw + EPS)).clamp(0.0, 1.0);
-                let y = 0.5 * (m + self.seg1) - 0.25 * k * (x0 - 2.0 * x1 + x2);
-                self.seg1 = m;
-                y
-            }
         };
         (self.x2, self.x1, self.p1) = (self.x1, x0, p0);
         ftz(y)
     }
+}
+
+/// Hann-B1, both channels side by side: `AaChan::tick`'s steps, with the four windows in one pass.
+#[inline(always)]
+fn hann(ch: &mut [AaChan; 2], win: &mut Tri, x: [f64; 2], curve: impl Fn(f64) -> Pt, same: bool) -> [f64; 2] {
+    let x0 = x.map(|x| if x.is_finite() { x } else { 0.0 });
+    let (x1, x2) = ([ch[0].x1, ch[1].x1], [ch[0].x2, ch[1].x2]);
+    let p0 = x0.map(&curve);
+    let p1 = if same { [ch[0].p1, ch[1].p1] } else { x1.map(&curve) };
+    let d = [x0[0] - x1[0], x0[1] - x1[1]];
+    let m: [f64; 2] = std::array::from_fn(|c| if d[c].abs() < CLOSE { curve(0.5 * (x0[c] + x1[c])).f } else { (p0[c].big_f - p1[c].big_f) / d[c] });
+    let w = win.push([d[0] * d[0], d[1] * d[1], d[0] * (p0[0].f - p1[0].f), d[1] * (p0[1].f - p1[1].f)]);
+    std::array::from_fn(|c| {
+        let k = ((w[2 + c] + EPS) / (w[c] + EPS)).clamp(0.0, 1.0);
+        let y = 0.5 * (m[c] + ch[c].seg1) - 0.25 * k * (x0[c] - 2.0 * x1[c] + x2[c]);
+        (ch[c].seg1, ch[c].x2, ch[c].x1, ch[c].p1) = (m[c], x1[c], x0[c], p0[c]);
+        ftz(y)
+    })
 }
 
 // ------------------------------------------------------------------------------- oversampling
@@ -500,6 +500,7 @@ pub struct Shaped<S: Shaper> {
     /// Delay of each stage's up (and of its down) filter, in that stage's samples.
     stage_delay: Vec<usize>,
     ach: [AaChan; 2],
+    win: Tri,
     /// Delay at the top rate that makes the total latency whole host samples.
     pad: [[f64; MAX_FACTOR]; 2],
     pad_len: usize,
@@ -522,7 +523,8 @@ impl<S: Shaper> Shaped<S> {
             down: [Vec::new(), Vec::new()],
             tile: Default::default(),
             stage_delay: Vec::new(),
-            ach: [AaChan::new(1), AaChan::new(1)],
+            ach: [AaChan::new(), AaChan::new()],
+            win: Tri::new(1),
             pad: [[0.0; MAX_FACTOR]; 2],
             pad_len: 0,
             pad_pos: 0,
@@ -544,9 +546,8 @@ impl<S: Shaper> Shaped<S> {
         self.s.set_rate(rate);
         self.alpha = 1.0 - (-1.0 / (rate * 2e-3)).exp();
         let win = (rate * 2e-3).round() as usize;
-        for c in &mut self.ach {
-            c.restart(win);
-        }
+        self.ach = [AaChan::new(), AaChan::new()];
+        self.win.restart(win);
         for c in 0..2 {
             self.up[c].iter_mut().for_each(Up::clear);
             self.down[c].iter_mut().for_each(Down::clear);
@@ -588,6 +589,10 @@ impl<S: Shaper> Shaped<S> {
             }
             None => s.curve(v),
         };
+        if aa == Aa::HannB1 {
+            let y = hann(&mut self.ach, &mut self.win, u, curve, same);
+            return self.s.post(y);
+        }
         let y = [self.ach[0].tick(aa, u[0], curve, alpha, same), self.ach[1].tick(aa, u[1], curve, alpha, same)];
         self.s.post(y)
     }
@@ -607,7 +612,7 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
         self.tile = std::array::from_fn(|_| vec![0.0; TILE * MAX_FACTOR]);
         let max_rate = self.fs * MAX_FACTOR as f64;
         let cap = (max_rate * 2e-3).round() as usize + 1;
-        self.ach = [AaChan::new(cap), AaChan::new(cap)];
+        self.win = Tri::new(cap);
         self.s.alloc(max_rate);
         self.configure();
     }
@@ -914,6 +919,62 @@ mod tests {
         let split: [usize; 12] = [0, 1, 31, 33, 32, 7, 64, 100, 0, 5, 300, 127];
         for (os, label) in OS_LABELS.iter().enumerate() {
             assert!(run(os, &split) == run(os, &ones), "{label}");
+        }
+    }
+
+    /// One lane of the old per-signal moving sum.
+    struct PlainMovSum {
+        buf: Vec<f64>,
+        len: usize,
+        pos: usize,
+        sum: f64,
+    }
+    impl PlainMovSum {
+        fn new(cap: usize) -> Self {
+            Self { buf: vec![0.0; cap.max(1)], len: 1, pos: 0, sum: 0.0 }
+        }
+        fn restart(&mut self, len: usize) {
+            self.len = len.clamp(1, self.buf.len());
+            self.buf[..self.len].fill(0.0);
+            self.pos = 0;
+            self.sum = 0.0;
+        }
+        fn push(&mut self, v: f64) -> f64 {
+            self.sum += v - self.buf[self.pos];
+            self.buf[self.pos] = v;
+            self.pos += 1;
+            if self.pos >= self.len {
+                self.pos = 0;
+                self.sum = self.buf[..self.len].iter().sum();
+            }
+            self.sum
+        }
+    }
+
+    #[test]
+    fn combined_windows_match_four_plain_ones_bit_for_bit() {
+        let vals = [0.0, -0.0, 1.0, -1.0, 0.1, 1e-300, 1e300, -1e300, 3.5];
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        for len in [1usize, 2, 3, 7, 16, 96, 193] {
+            let mut tri = Tri::new(193);
+            let mut plain: [(PlainMovSum, PlainMovSum); 4] = std::array::from_fn(|_| (PlainMovSum::new(193), PlainMovSum::new(193)));
+            tri.restart(len);
+            for (p0, p1) in &mut plain {
+                p0.restart(len);
+                p1.restart(len);
+            }
+            for i in 0..len * 5 + 7 {
+                let v: [f64; 4] = std::array::from_fn(|c| if i % 13 == c { vals[(i + c) % vals.len()] } else { next() });
+                let got = tri.push(v);
+                for (c, ((p0, p1), got)) in plain.iter_mut().zip(got).enumerate() {
+                    let want = p1.push(p0.push(v[c]));
+                    assert_eq!(got.to_bits(), want.to_bits(), "len {len} step {i} lane {c}");
+                }
+            }
         }
     }
 }
