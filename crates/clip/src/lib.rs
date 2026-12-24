@@ -220,10 +220,10 @@ mod delay_tests {
                         *v = a.push(*v, d);
                     }
                     b.run(&mut xb, d);
-                    for i in 0..len {
+                    for (i, (a, b)) in xa.iter().zip(&xb).enumerate() {
                         assert_eq!(
-                            xa[i].to_bits(),
-                            xb[i].to_bits(),
+                            a.to_bits(),
+                            b.to_bits(),
                             "alloc {alloc} d {d} block {len} at {at} sample {i}"
                         );
                     }
@@ -244,7 +244,7 @@ mod delay_tests {
         assert!(!steady(1.0, 2.0, 0.5));
         // A nonzero step that rounds away must count as steady.
         assert!(steady(1.0, 1.0 + f32::EPSILON, 0.5));
-        let smooth: f32 = 1.0 - (-1.0 / (0.005 * 48_000.0)).exp();
+        let smooth = 1.0f32 - (-1.0f32 / (0.005f32 * 48_000.0f32)).exp();
         let (mut cur, target) = (0.0f32, 1.0f32);
         let mut steps = 0;
         while !steady(cur, target, smooth) {
