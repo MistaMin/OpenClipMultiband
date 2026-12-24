@@ -26,17 +26,9 @@ impl<const CAP: usize> Default for Window<CAP> {
 }
 impl<const CAP: usize> Window<CAP> {
     fn put(&mut self, history: usize, x: &[f32]) {
-        self.put_body(history, x);
-    }
-    #[inline(always)]
-    fn put_body(&mut self, history: usize, x: &[f32]) {
         self.samples[history..history + x.len()].copy_from_slice(x);
     }
     fn finish(&mut self, history: usize, n: usize) {
-        self.finish_body(history, n);
-    }
-    #[inline(always)]
-    fn finish_body(&mut self, history: usize, n: usize) {
         self.samples.copy_within(n..n + history, 0);
     }
 }
@@ -68,45 +60,226 @@ fn pairs_out<const M: usize>(
     pairs(acc, x, taps, a, b);
 }
 
-impl<const CAP: usize> Window<CAP> {
-    fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
-        self.interpolate_body::<false, M>(x, out, taps);
-    }
+macro_rules! interpolate_impl {
+    ($self:ident, $x:ident, $out:ident, $taps:ident, $m:ident) => {{
+        let n = $x.len();
+        $self.put(2 * $m, $x);
+        let a = &$self.samples;
 
-    #[inline(always)]
-    fn interpolate_body<const FMA: bool, const M: usize>(
-        &mut self,
-        x: &[f32],
-        out: &mut [f32],
-        taps: &[f32; M],
-    ) {
-        let n = x.len();
-        if FMA {
-            self.put_body(2 * M, x);
-        } else {
-            self.put(2 * M, x);
-        }
-        let a = &self.samples;
-
-        for (k, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
+        for (k, out) in $out[..2 * n].chunks_mut(2 * LANES).enumerate() {
             let k = k * LANES;
             let mut mids = [0.0; LANES];
-            pairs(&mut mids, &a[k + 1..k + 2 * M + LANES], taps, M - 1, M);
+            pairs(&mut mids, &a[k + 1..k + 2 * $m + LANES], $taps, $m - 1, $m);
             for ((pair, &even), &odd) in out
                 .as_chunks_mut::<2>()
                 .0
                 .iter_mut()
-                .zip(&a[M + k..])
+                .zip(&a[$m + k..])
                 .zip(&mids)
             {
                 pair.copy_from_slice(&[even, odd]);
             }
         }
-        if FMA {
-            self.finish_body(2 * M, n);
-        } else {
-            self.finish(2 * M, n);
+        $self.finish(2 * $m, n);
+    }};
+}
+
+macro_rules! apply_impl {
+    ($self:ident, $x:ident, $out:ident, $centre:ident, $even:ident, $odd:ident, $m:ident, $pair:ident) => {{
+        let m = $m;
+        let n = $out.len();
+        for ((pair, e), o) in $x
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&mut $self.even.samples[2 * m..])
+            .zip(&mut $self.odd.samples[2 * m..])
+        {
+            *e = pair[0];
+            *o = pair[1];
         }
+
+        for (k, out) in $out.chunks_mut(LANES).enumerate() {
+            let k = k * LANES;
+            let ewin = &$self.even.samples[k..k + 2 * m + LANES];
+            let owin = &$self.odd.samples[k..k + 2 * m + LANES];
+            let mut y = [0.0f32; LANES];
+            let cwin = &ewin[m..m + LANES];
+            for j in 0..LANES {
+                y[j] = $centre * cwin[j];
+            }
+            $pair(&mut y, ewin, $even, m - 1, m + 1);
+            $pair(&mut y, owin, $odd, m - 1, m);
+            for (o, &v) in out.iter_mut().zip(&y) {
+                *o = v;
+            }
+        }
+        $self.even.finish(2 * m, n);
+        $self.odd.finish(2 * m, n);
+    }};
+}
+
+macro_rules! detect_impl {
+    ($self:ident, $x:ident, $peak:ident, $last:ident) => {{
+        let n = $peak.len();
+        for c in 0..TILE / LANES {
+            let k = c * LANES;
+            if k >= n {
+                break;
+            }
+            let peak = &mut $peak[k..(k + LANES).min(n)];
+            let x = &$x[k..k + LANES + 31];
+            let (mut sum, mut diff, mut half) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
+            for i in 0..16 {
+                let a: &[f32; LANES] = x[i..i + LANES].try_into().unwrap();
+                let b: &[f32; LANES] = x[31 - i..31 - i + LANES].try_into().unwrap();
+                for j in 0..LANES {
+                    let pair = a[j] + b[j];
+                    sum[j] = pair.mul_add($self.sum[i], sum[j]);
+                    diff[j] = (a[j] - b[j]).mul_add($self.diff[i], diff[j]);
+                    half[j] = pair.mul_add($self.half[i], half[j]);
+                }
+            }
+            let on: &[f32; LANES + 1] = x[15..16 + LANES].try_into().unwrap();
+            let mut before = *$last;
+            for (j, p) in peak.iter_mut().enumerate() {
+                let q = sum[j] + diff[j];
+                let tq = sum[j] - diff[j];
+                let (a, b, next) = (on[j], half[j], on[j + 1]);
+                let c = q.abs() > a.abs();
+                let (mid, left, right) = (pick(c, q, a), pick(c, a, before), pick(c, b, q));
+                let c = b.abs() > mid.abs();
+                let (mid, left, right) =
+                    (pick(c, b, mid), pick(c, q, left), pick(c, tq, right));
+                let c = tq.abs() > mid.abs();
+                let (mid, left, right) = (
+                    pick(c, tq, mid),
+                    pick(c, b, left),
+                    pick(c, next, right),
+                );
+                // A parabola through three signed samples estimates the extremum between grid points.
+                let mag = mid.abs();
+                let curve = (2.0 * mid - left - right).abs();
+                let slope = (right - left).abs().min(curve);
+                let refined = mag + 0.125 * slope * slope / curve.max(1e-12);
+                *p = p.max(refined);
+                before = tq;
+            }
+            *$last = before;
+        }
+    }};
+}
+
+macro_rules! render_impl {
+    ($self:ident, $x:ident, $ctrl:ident, $bank:ident, $probe:ident, $peak:ident, $interp:ident, $apply:ident, $detect:ident, $mean:ident) => {{
+        let n = $x.len();
+        for v in $x.iter_mut() {
+            *v = if v.abs() >= 1e-24 {
+                v.clamp(-1e20, 1e20)
+            } else {
+                0.0
+            };
+        }
+        let mut x2 = [0.0; TILE * 2];
+        let x2 = &mut x2[..n * 2];
+        let mut x4 = [0.0; TILE * 4];
+        let x4 = &mut x4[..n * 4];
+        $self.up.$interp($x, x2, &OUTER);
+        $self.inner_up.$interp(x2, x4, &INNER);
+        let mut x8 = [0.0; TILE * 8];
+        let x8 = &mut x8[..8 * n];
+        $self.top_up.$interp(
+            x4,
+            &mut $self.intervals.samples[9..9 + 8 * n],
+            &TOP,
+        );
+        // Read the centred tangent eight oversampled ticks behind the input.
+        let v = &$self.intervals.samples;
+        for (i, (out, &ctl)) in x8.as_chunks_mut::<8>().0.iter_mut().zip($ctrl).enumerate() {
+            for (j, a) in out.iter_mut().enumerate() {
+                let k = 8 * i + j;
+                let mid = v[k + 1];
+                let half = 0.25 * (v[k + 2] - v[k]).abs();
+                *a = ctl.$mean(mid, half);
+            }
+        }
+        $self.intervals.finish(9, 8 * n);
+        $self.top_down.$apply(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
+        $self.inner_down.$apply(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
+        $self.down.$apply(
+            x2,
+            &mut $self.audio.samples[31..31 + n],
+            $bank.centre,
+            &$bank.even,
+            &$bank.odd,
+        );
+        $probe.$detect(&$self.audio.samples, $peak, &mut $self.last_quarter);
+        let emit = 31 - FORECAST_DELAY;
+        $x.copy_from_slice(&$self.audio.samples[emit..emit + n]);
+        $self.audio.finish(31, n);
+    }};
+}
+
+macro_rules! primitive_impl {
+    ($self:ident, $x:ident) => {{
+        let ceiling = $self.ceiling as f64;
+        let width = $self.width as f64;
+        let k = ceiling - width;
+        let span = 2.0 * width;
+        let a = $x.abs();
+        let core = a.min(k);
+        let d = (a - k).clamp(0.0, span);
+        let t = d * $self.inv_span as f64;
+        0.5 * core * core
+            + k * d
+            + d * d * (0.5 + t * t * (-0.25 + 0.1 * t))
+            + ceiling * (a - (ceiling + width)).max(0.0)
+    }};
+}
+
+macro_rules! mean_impl {
+    ($self:ident, $mid:ident, $half:ident, $prim:ident, $clip:ident) => {{
+        let mid = $mid;
+        let half = $half;
+        if mid.abs() + half <= $self.ceiling - $self.width {
+            return mid;
+        }
+        if mid.abs() - half >= $self.ceiling + $self.width {
+            return $self.ceiling.copysign(mid);
+        }
+        // Limit cancellation for nearly equal endpoints.
+        if half <= 0.002 * $self.width {
+            return $self.$clip(mid);
+        }
+        let (mid, half) = (mid as f64, half as f64);
+        (($self.$prim(mid + half) - $self.$prim(mid - half)) / (2.0 * half)) as f32
+    }};
+}
+
+macro_rules! clip_impl {
+    ($self:ident, $x:ident) => {{
+        let a = $x.abs();
+        let knee = $self.ceiling - $self.width;
+        let t = ((a - knee) * $self.inv_span).clamp(0.0, 1.0);
+        let transition = t * (1.0 - t * t * (1.0 - 0.5 * t));
+        (knee.min(a) + 2.0 * $self.width * transition).copysign($x)
+    }};
+}
+
+impl<const CAP: usize> Window<CAP> {
+    fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
+        interpolate_impl!(self, x, out, taps, M);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn interpolate_fma<const M: usize>(
+        &mut self,
+        x: &[f32],
+        out: &mut [f32],
+        taps: &[f32; M],
+    ) {
+        interpolate_impl!(self, x, out, taps, M);
     }
 }
 
@@ -124,11 +297,12 @@ impl<const CAP: usize> Decimator<CAP> {
         even: &[f32; ME],
         odd: &[f32; MO],
     ) {
-        self.apply_body::<false, ME, MO>(x, out, centre, even, odd);
+        apply_impl!(self, x, out, centre, even, odd, MO, pairs_out);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn apply_body<const FMA: bool, const ME: usize, const MO: usize>(
+    fn apply_fma<const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
         out: &mut [f32],
@@ -136,46 +310,7 @@ impl<const CAP: usize> Decimator<CAP> {
         even: &[f32; ME],
         odd: &[f32; MO],
     ) {
-        let m = MO;
-        let n = out.len();
-        for ((pair, e), o) in x
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(&mut self.even.samples[2 * m..])
-            .zip(&mut self.odd.samples[2 * m..])
-        {
-            *e = pair[0];
-            *o = pair[1];
-        }
-
-        for (k, out) in out.chunks_mut(LANES).enumerate() {
-            let k = k * LANES;
-            let ewin = &self.even.samples[k..k + 2 * m + LANES];
-            let owin = &self.odd.samples[k..k + 2 * m + LANES];
-            let mut y = [0.0f32; LANES];
-            let cwin = &ewin[m..m + LANES];
-            for j in 0..LANES {
-                y[j] = centre * cwin[j];
-            }
-            if FMA {
-                pairs(&mut y, ewin, even, m - 1, m + 1);
-                pairs(&mut y, owin, odd, m - 1, m);
-            } else {
-                pairs_out(&mut y, ewin, even, m - 1, m + 1);
-                pairs_out(&mut y, owin, odd, m - 1, m);
-            }
-            for (o, &v) in out.iter_mut().zip(&y) {
-                *o = v;
-            }
-        }
-        if FMA {
-            self.even.finish_body(2 * m, n);
-            self.odd.finish_body(2 * m, n);
-        } else {
-            self.even.finish(2 * m, n);
-            self.odd.finish(2 * m, n);
-        }
+        apply_impl!(self, x, out, centre, even, odd, MO, pairs);
     }
 }
 
@@ -190,67 +325,31 @@ struct FrameSettings {
 }
 impl FrameSettings {
     fn primitive(self, x: f64) -> f64 {
-        self.primitive_body(x)
-    }
-    #[inline(always)]
-    fn primitive_body(self, x: f64) -> f64 {
-        let ceiling = self.ceiling as f64;
-        let width = self.width as f64;
-        let k = ceiling - width;
-        let span = 2.0 * width;
-        let a = x.abs();
-        let core = a.min(k);
-        let d = (a - k).clamp(0.0, span);
-        let t = d * self.inv_span as f64;
-        0.5 * core * core
-            + k * d
-            + d * d * (0.5 + t * t * (-0.25 + 0.1 * t))
-            + ceiling * (a - (ceiling + width)).max(0.0)
+        primitive_impl!(self, x)
     }
     fn mean(self, mid: f32, half: f32) -> f32 {
-        self.mean_body::<false>(mid, half)
-    }
-    #[inline(always)]
-    fn mean_body<const FMA: bool>(self, mid: f32, half: f32) -> f32 {
-        if mid.abs() + half <= self.ceiling - self.width {
-            return mid;
-        }
-        if mid.abs() - half >= self.ceiling + self.width {
-            return self.ceiling.copysign(mid);
-        }
-        // Limit cancellation for nearly equal endpoints.
-        if half <= 0.002 * self.width {
-            return if FMA {
-                self.clip_body(mid)
-            } else {
-                self.clip(mid)
-            };
-        }
-        let (mid, half) = (mid as f64, half as f64);
-        let hi = if FMA {
-            self.primitive_body(mid + half)
-        } else {
-            self.primitive(mid + half)
-        };
-        let lo = if FMA {
-            self.primitive_body(mid - half)
-        } else {
-            self.primitive(mid - half)
-        };
-        ((hi - lo) / (2.0 * half)) as f32
+        mean_impl!(self, mid, half, primitive, clip)
     }
     #[inline]
     fn clip(self, x: f32) -> f32 {
-        self.clip_body(x)
+        clip_impl!(self, x)
     }
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn clip_body(self, x: f32) -> f32 {
-        let a = x.abs();
-        let knee = self.ceiling - self.width;
-        let t = ((a - knee) * self.inv_span).clamp(0.0, 1.0);
-        let transition = t * (1.0 - t * t * (1.0 - 0.5 * t));
-        (knee.min(a) + 2.0 * self.width * transition).copysign(x)
+    fn primitive_fma(self, x: f64) -> f64 {
+        primitive_impl!(self, x)
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn mean_fma(self, mid: f32, half: f32) -> f32 {
+        mean_impl!(self, mid, half, primitive_fma, clip_fma)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn clip_fma(self, x: f32) -> f32 {
+        clip_impl!(self, x)
+    }
+
 }
 
 #[derive(Default)]
@@ -275,11 +374,14 @@ impl Channel {
         probe: &PeakDetector,
         peak: &mut [f32],
     ) {
-        self.render_body::<false>(x, ctrl, bank, probe, peak);
+        render_impl!(
+            self, x, ctrl, bank, probe, peak, interpolate, apply, detect, mean
+        );
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn render_body<const FMA: bool>(
+    fn render_fma(
         &mut self,
         x: &mut [f32],
         ctrl: &[FrameSettings],
@@ -287,86 +389,18 @@ impl Channel {
         probe: &PeakDetector,
         peak: &mut [f32],
     ) {
-        let n = x.len();
-        for v in x.iter_mut() {
-            *v = if v.abs() >= 1e-24 {
-                v.clamp(-1e20, 1e20)
-            } else {
-                0.0
-            };
-        }
-        let mut x2 = [0.0; TILE * 2];
-        let x2 = &mut x2[..n * 2];
-        let mut x4 = [0.0; TILE * 4];
-        let x4 = &mut x4[..n * 4];
-        if FMA {
-            self.up.interpolate_body::<FMA, _>(x, x2, &OUTER);
-            self.inner_up.interpolate_body::<FMA, _>(x2, x4, &INNER);
-        } else {
-            self.up.interpolate(x, x2, &OUTER);
-            self.inner_up.interpolate(x2, x4, &INNER);
-        }
-        let mut x8 = [0.0; TILE * 8];
-        let x8 = &mut x8[..8 * n];
-        if FMA {
-            self.top_up.interpolate_body::<FMA, _>(
-                x4,
-                &mut self.intervals.samples[9..9 + 8 * n],
-                &TOP,
-            );
-        } else {
-            self.top_up
-                .interpolate(x4, &mut self.intervals.samples[9..9 + 8 * n], &TOP);
-        }
-        // Read the centred tangent eight oversampled ticks behind the input.
-        let v = &self.intervals.samples;
-        for (i, (out, &ctl)) in x8.as_chunks_mut::<8>().0.iter_mut().zip(ctrl).enumerate() {
-            for (j, a) in out.iter_mut().enumerate() {
-                let k = 8 * i + j;
-                let mid = v[k + 1];
-                let half = 0.25 * (v[k + 2] - v[k]).abs();
-                *a = if FMA {
-                    ctl.mean_body::<FMA>(mid, half)
-                } else {
-                    ctl.mean(mid, half)
-                };
-            }
-        }
-        if FMA {
-            self.intervals.finish_body(9, 8 * n);
-            self.top_down
-                .apply_body::<FMA, _, _>(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
-            self.inner_down
-                .apply_body::<FMA, _, _>(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
-            self.down.apply_body::<FMA, _, _>(
-                x2,
-                &mut self.audio.samples[31..31 + n],
-                bank.centre,
-                &bank.even,
-                &bank.odd,
-            );
-            probe.detect_body(&self.audio.samples, peak, &mut self.last_quarter);
-        } else {
-            self.intervals.finish(9, 8 * n);
-            self.top_down.apply(x8, x4, 0.5, &[], &TOP.map(|h| 0.5 * h));
-            self.inner_down
-                .apply(x4, x2, 0.5, &[], &INNER.map(|h| 0.5 * h));
-            self.down.apply(
-                x2,
-                &mut self.audio.samples[31..31 + n],
-                bank.centre,
-                &bank.even,
-                &bank.odd,
-            );
-            probe.detect(&self.audio.samples, peak, &mut self.last_quarter);
-        }
-        let emit = 31 - FORECAST_DELAY;
-        x.copy_from_slice(&self.audio.samples[emit..emit + n]);
-        if FMA {
-            self.audio.finish_body(31, n);
-        } else {
-            self.audio.finish(31, n);
-        }
+        render_impl!(
+            self,
+            x,
+            ctrl,
+            bank,
+            probe,
+            peak,
+            interpolate_fma,
+            apply_fma,
+            detect_fma,
+            mean_fma
+        );
     }
 }
 
@@ -418,57 +452,15 @@ impl PeakDetector {
         }
     }
     fn detect(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
-        self.detect_body(x, peak, last);
+        detect_impl!(self, x, peak, last);
     }
+
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn detect_body(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
-        let n = peak.len();
-        for c in 0..TILE / LANES {
-            let k = c * LANES;
-            if k >= n {
-                break;
-            }
-            let peak = &mut peak[k..(k + LANES).min(n)];
-            let x = &x[k..k + LANES + 31];
-            let (mut sum, mut diff, mut half) = ([0.0f32; LANES], [0.0f32; LANES], [0.0f32; LANES]);
-            for i in 0..16 {
-                let a: &[f32; LANES] = x[i..i + LANES].try_into().unwrap();
-                let b: &[f32; LANES] = x[31 - i..31 - i + LANES].try_into().unwrap();
-                for j in 0..LANES {
-                    let pair = a[j] + b[j];
-                    sum[j] = pair.mul_add(self.sum[i], sum[j]);
-                    diff[j] = (a[j] - b[j]).mul_add(self.diff[i], diff[j]);
-                    half[j] = pair.mul_add(self.half[i], half[j]);
-                }
-            }
-            let on: &[f32; LANES + 1] = x[15..16 + LANES].try_into().unwrap();
-            let mut before = *last;
-            for (j, p) in peak.iter_mut().enumerate() {
-                let q = sum[j] + diff[j];
-                let tq = sum[j] - diff[j];
-                let (a, b, next) = (on[j], half[j], on[j + 1]);
-                let c = q.abs() > a.abs();
-                let (mid, left, right) = (pick(c, q, a), pick(c, a, before), pick(c, b, q));
-                let c = b.abs() > mid.abs();
-                let (mid, left, right) =
-                    (pick(c, b, mid), pick(c, q, left), pick(c, tq, right));
-                let c = tq.abs() > mid.abs();
-                let (mid, left, right) = (
-                    pick(c, tq, mid),
-                    pick(c, b, left),
-                    pick(c, next, right),
-                );
-                // A parabola through three signed samples estimates the extremum between grid points.
-                let mag = mid.abs();
-                let curve = (2.0 * mid - left - right).abs();
-                let slope = (right - left).abs().min(curve);
-                let refined = mag + 0.125 * slope * slope / curve.max(1e-12);
-                *p = p.max(refined);
-                before = tq;
-            }
-            *last = before;
-        }
+    fn detect_fma(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
+        detect_impl!(self, x, peak, last);
     }
+
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -517,10 +509,6 @@ impl Master {
     }
     // Five forecast gain values spread the attack across the look-ahead.
     fn gain(&mut self, peak: f32, c: f32, release: f32) -> f32 {
-        self.gain_body(peak, c, release)
-    }
-    #[inline(always)]
-    fn gain_body(&mut self, peak: f32, c: f32, release: f32) -> f32 {
         let required = (0.996 * c / peak.max(1e-12)).min(1.0);
         self.envelope =
             (required as f64).min(self.envelope + release as f64 * (1.0 - self.envelope));
@@ -530,10 +518,6 @@ impl Master {
         (self.gain_sum / GAIN_TAPS as f64) as f32
     }
     fn coefficients(&self) -> FrameSettings {
-        self.coefficients_body()
-    }
-    #[inline(always)]
-    fn coefficients_body(&self) -> FrameSettings {
         let c = self.current.ceiling;
         let w = c * (0.035 + 0.40 * self.current.shape);
         let release = 1.0 / (self.rate * (0.008 + 0.072 * self.current.character));
@@ -622,12 +606,7 @@ impl Master {
         for (left, right) in l.chunks_mut(TILE).zip(r.chunks_mut(TILE)) {
             let n = left.len().min(right.len());
             let (left, right) = (&mut left[..n], &mut right[..n]);
-            let first = if FMA {
-                self.coefficients_body()
-            } else {
-                self.coefficients()
-            };
-            let mut controls = [first; TILE];
+            let mut controls = [self.coefficients(); TILE];
             if self.current != self.target {
                 for control in &mut controls[..n] {
                     fn slew(x: &mut f32, target: f32, alpha: f32) {
@@ -641,39 +620,34 @@ impl Master {
                         self.target.character,
                         self.smooth,
                     );
-                    *control = if FMA {
-                        self.coefficients_body()
-                    } else {
-                        self.coefficients()
-                    };
+                    *control = self.coefficients();
                 }
             }
             let mut peak = [0.0; TILE];
             if FMA {
-                self.ch[0].render_body::<FMA>(
-                    left,
-                    &controls,
-                    &self.down,
-                    &self.probe,
-                    &mut peak[..n],
-                );
-                self.ch[1].render_body::<FMA>(
-                    right,
-                    &controls,
-                    &self.down,
-                    &self.probe,
-                    &mut peak[..n],
-                );
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.ch[0].render_fma(
+                        left,
+                        &controls,
+                        &self.down,
+                        &self.probe,
+                        &mut peak[..n],
+                    );
+                    self.ch[1].render_fma(
+                        right,
+                        &controls,
+                        &self.down,
+                        &self.probe,
+                        &mut peak[..n],
+                    );
+                }
             } else {
                 self.ch[0].render(left, &controls, &self.down, &self.probe, &mut peak[..n]);
                 self.ch[1].render(right, &controls, &self.down, &self.probe, &mut peak[..n]);
             }
             for (((l, r), &p), ctl) in left.iter_mut().zip(right).zip(&peak).zip(&controls) {
-                let gain = if FMA {
-                    self.gain_body(p, ctl.ceiling, ctl.release)
-                } else {
-                    self.gain(p, ctl.ceiling, ctl.release)
-                };
+                let gain = self.gain(p, ctl.ceiling, ctl.release);
                 let rail = self.target.ceiling;
                 *l = (*l * gain).clamp(-rail, rail);
                 *r = (*r * gain).clamp(-rail, rail);
