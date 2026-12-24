@@ -45,6 +45,10 @@ pub trait Shaper: Send {
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         x
     }
+    /// Whether the last `pre` changed anything `curve` reads. `true` is always safe.
+    fn moved(&self) -> bool {
+        true
+    }
     /// The static curve with the current settings. Odd or not, monotone, slope within 0..=1.
     fn curve(&self, x: f64) -> Pt;
     /// Stage after the curve.
@@ -77,6 +81,9 @@ impl Shaper for Box<dyn Shaper> {
     }
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         (**self).pre(x)
+    }
+    fn moved(&self) -> bool {
+        (**self).moved()
     }
     fn curve(&self, x: f64) -> Pt {
         (**self).curve(x)
@@ -133,11 +140,13 @@ pub struct Glide {
     target: [f64; 3],
     a: [f64; 3],
     fresh: bool,
+    /// What the last `tick` returned.
+    pub moved: bool,
 }
 
 impl Glide {
     pub fn new(start: [f64; 3]) -> Self {
-        Self { cur: start, target: start, a: [1.0; 3], fresh: true }
+        Self { cur: start, target: start, a: [1.0; 3], fresh: true, moved: true }
     }
     /// Glide times in ms for the three values.
     pub fn set_rate(&mut self, rate: f64, ms: [f64; 3]) {
@@ -167,6 +176,7 @@ impl Glide {
                 moved = true;
             }
         }
+        self.moved = moved;
         moved
     }
 }
@@ -299,14 +309,15 @@ impl AaChan {
         ftz(y)
     }
 
-    /// One processing-rate sample through the method, with `curve` the current curve.
-    fn tick(&mut self, aa: Aa, x0: f64, curve: &dyn Fn(f64) -> Pt, alpha: f64) -> f64 {
+    /// One processing-rate sample through the method, with `curve` the current curve. `same` means
+    /// no setting `curve` reads has moved since the last tick, so the kept point is reused.
+    fn tick(&mut self, aa: Aa, x0: f64, curve: impl Fn(f64) -> Pt, alpha: f64, same: bool) -> f64 {
         let x0 = if x0.is_finite() { x0 } else { 0.0 };
         let p0 = curve(x0);
-        // The previous point is re-evaluated with the current settings, so a moving setting never
-        // subtracts an antiderivative from another curve.
+        // The previous point is kept only while the settings that made it are unchanged, so a moving
+        // setting never subtracts an antiderivative from another curve.
         let (x1, x2) = (self.x1, self.x2);
-        let p1 = if aa == Aa::None { self.p1 } else { curve(x1) };
+        let p1 = if same || aa == Aa::None { self.p1 } else { curve(x1) };
         let d = x0 - x1;
         let mean = || if d.abs() < CLOSE { curve(0.5 * (x0 + x1)).f } else { (p0.big_f - p1.big_f) / d };
         let y = match aa {
@@ -443,6 +454,8 @@ pub struct Shaped<S: Shaper> {
     twin: bool,
     /// A drawn curve in place of the shaper's own.
     drawn: Option<Drawn>,
+    /// The kept curve point may belong to other settings than the next frame's.
+    stale: bool,
     fs: f64,
     up: [Vec<Up>; 2],
     down: [Vec<Down>; 2],
@@ -465,6 +478,7 @@ impl<S: Shaper> Shaped<S> {
             stages: 0,
             twin: false,
             drawn: None,
+            stale: true,
             fs: 48_000.0,
             up: [Vec::new(), Vec::new()],
             down: [Vec::new(), Vec::new()],
@@ -487,6 +501,7 @@ impl<S: Shaper> Shaped<S> {
     /// Applies the current method and factor: rates, windows, latency. Clears state.
     fn configure(&mut self) {
         let rate = self.rate();
+        self.stale = true;
         self.s.set_rate(rate);
         self.alpha = 1.0 - (-1.0 / (rate * 2e-3)).exp();
         let win = (rate * 2e-3).round() as usize;
@@ -518,13 +533,15 @@ impl<S: Shaper> Shaped<S> {
             self.pad_pos = (self.pad_pos + 1) % MAX_FACTOR;
         }
         let u = self.s.pre(x);
-        let (aa, alpha, drawn) = (self.aa, self.alpha, self.drawn);
+        let same = !std::mem::replace(&mut self.stale, false) && !self.s.moved();
+        let (aa, alpha, drawn) = (self.aa, self.alpha, &self.drawn);
         if self.twin {
+            self.stale = true;
             let y = [self.ach[0].linear(aa, u[0]), self.ach[1].linear(aa, u[1])];
             return self.s.post(y);
         }
         let s = &self.s;
-        let curve = |v: f64| match &drawn {
+        let curve = |v: f64| match drawn {
             Some(d) => {
                 let c = s.ceiling();
                 let p = d.at(v / c);
@@ -532,7 +549,7 @@ impl<S: Shaper> Shaped<S> {
             }
             None => s.curve(v),
         };
-        let y = [self.ach[0].tick(aa, u[0], &curve, alpha), self.ach[1].tick(aa, u[1], &curve, alpha)];
+        let y = [self.ach[0].tick(aa, u[0], curve, alpha, same), self.ach[1].tick(aa, u[1], curve, alpha, same)];
         self.s.post(y)
     }
 }
@@ -562,6 +579,7 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn set(&mut self, ceiling: f32, shape: f32, character: f32) {
         // A drawn curve takes Shape and Character out of play: the stages run at their usual settings.
         let [shape, character] = if self.drawn.is_some() { self.s.recommended() } else { [shape as f64, character as f64] };
+        self.stale = true;
         self.s.set(ceiling as f64, shape, character);
     }
 
@@ -575,9 +593,11 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
 
     fn set_twin(&mut self, on: bool) {
         self.twin = on;
+        self.stale = true;
     }
 
     fn set_custom(&mut self, points: Option<&[f32]>) {
+        self.stale = true;
         self.drawn = points.map(Drawn::new);
     }
 
@@ -752,5 +772,79 @@ mod tests {
         println!("naive {naive:.1} b1 {b1:.1} adaptive {ad:.1} os4 {os4:.1} os16 {os16:.1} b1x16 {b1_16:.1}");
         assert!(b1 < naive - 6.0 && ad < naive - 3.0, "naive {naive} b1 {b1} adaptive {ad}");
         assert!(os4 < naive - 15.0 && os16 < os4 - 3.0 && b1_16 < os16 + 3.0, "os4 {os4} os16 {os16} b1x16 {b1_16}");
+    }
+
+    /// A gliding curve whose kept-point cache can be turned off, to compare both paths.
+    struct Latch {
+        g: Glide,
+        cache: bool,
+    }
+    impl Shaper for Latch {
+        fn name(&self) -> &'static str {
+            "Latch"
+        }
+        fn set_rate(&mut self, rate: f64) {
+            self.g.set_rate(rate, [5.0; 3]);
+        }
+        fn set(&mut self, c: f64, s: f64, ch: f64) {
+            self.g.set(c, s, ch);
+        }
+        fn ceiling(&self) -> f64 {
+            self.g.cur[0]
+        }
+        fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
+            self.g.tick();
+            x
+        }
+        fn moved(&self) -> bool {
+            !self.cache || self.g.moved
+        }
+        fn curve(&self, x: f64) -> Pt {
+            let [c, shape, _] = self.g.cur;
+            let k = 1.0 + 2.0 * shape;
+            let z = k * x / c;
+            let t = z.tanh();
+            let big = c * c / k * (z.abs() + (-2.0 * z.abs()).exp().ln_1p() - std::f64::consts::LN_2);
+            Pt { f: c * t, big_f: big, df: k * (1.0 - t * t) }
+        }
+    }
+
+    #[test]
+    fn kept_curve_point_matches_recomputing_it_every_sample() {
+        let x: Vec<f32> = (0..1024).map(|i| 0.9 * (i as f32 * 0.031).sin() + 0.4 * (i as f32 * 0.7).sin()).collect();
+        let pts: Vec<f32> = (1..=CURVE_POINTS).map(|k| ((k as f32) * 0.11).sin().abs()).collect();
+        fn run(cache: bool, aa: usize, os: usize, x: &[f32], pts: &[f32]) -> Vec<u32> {
+            let mut e = Shaped::new(Latch { g: Glide::new([1.0, 0.5, 0.5]), cache });
+            e.prepare(48_000.0, 512);
+            e.set_quality(aa, os);
+            let mut out = Vec::new();
+            for (i, chunk) in x.chunks(64).enumerate() {
+                let (mut l, mut r) = (chunk.to_vec(), chunk.to_vec());
+                match i {
+                    2 => e.set(0.7, 0.9, 0.2),
+                    4 => e.set_custom(Some(pts)),
+                    6 => {
+                        e.set(0.5, 0.3, 0.8);
+                        e.set_twin(true);
+                    }
+                    7 => e.set_twin(false),
+                    8 => {
+                        e.set_custom(None);
+                        e.reset();
+                    }
+                    10 => e.set_quality(1, 1),
+                    11 => e.set_quality(1, 1),
+                    12 => e.prepare(44_100.0, 512),
+                    14 => e.set(0.6, 0.4, 0.1),
+                    _ => {}
+                }
+                e.process(&mut l, &mut r);
+                out.extend(l.iter().map(|v| v.to_bits()));
+            }
+            out
+        }
+        for (aa, os) in [(0, 0), (1, 0), (2, 0), (0, 2)] {
+            assert_eq!(run(true, aa, os, &x, &pts), run(false, aa, os, &x, &pts), "{aa} {os}");
+        }
     }
 }
