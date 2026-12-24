@@ -401,82 +401,122 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
         let (ox, oy) = (qx.max(0.0), qy.max(0.0));
         (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0)
     };
-    // Skip a neighbour only when its coverage is exactly zero; the full ones are a range inside.
+    // Exact integer extents have exact zero-coverage neighbours and fully covered columns/rows.
+    let xi = x as i64;
+    let wi = w as i64;
+    let yi = y as i64;
+    let hi = h as i64;
     let (mut pa, mut pb) = (x0, x1);
-    let mut ca;
-    loop {
-        if pa >= pb {
+    let (fa, fb_col);
+    if w >= 0.0 && xi as f32 == x && wi as f32 == w {
+        let a = xi.clamp(0, fb.width as i64) as usize;
+        let b = (xi + wi).clamp(0, fb.width as i64) as usize;
+        if a >= b {
             return true;
         }
-        ca = cov(qx(pa));
-        if ca != 0.0 {
-            break;
+        pa = a;
+        pb = b;
+        fa = a;
+        fb_col = b;
+    } else {
+        // Skip a neighbour only when its coverage is exactly zero; the full ones are a range inside.
+        let mut ca;
+        loop {
+            if pa >= pb {
+                return true;
+            }
+            ca = cov(qx(pa));
+            if ca != 0.0 {
+                break;
+            }
+            pa += 1;
         }
-        pa += 1;
-    }
-    let mut cb;
-    loop {
-        if pb - 1 == pa {
-            cb = ca;
-            break;
+        let mut cb;
+        loop {
+            if pb - 1 == pa {
+                cb = ca;
+                break;
+            }
+            cb = cov(qx(pb - 1));
+            if cb != 0.0 {
+                break;
+            }
+            pb -= 1;
         }
-        cb = cov(qx(pb - 1));
-        if cb != 0.0 {
-            break;
+        let (mut a, mut b) = (pa, pb);
+        if ca < 1.0 {
+            a += 1;
+            while a < pb && cov(qx(a)) < 1.0 {
+                a += 1;
+            }
         }
-        pb -= 1;
-    }
-    let (mut fa, mut fb_col) = (pa, pb);
-    if ca < 1.0 {
-        fa += 1;
-        while fa < pb && cov(qx(fa)) < 1.0 {
-            fa += 1;
+        if cb < 1.0 {
+            b -= 1;
+            while b > a && cov(qx(b - 1)) < 1.0 {
+                b -= 1;
+            }
         }
-    }
-    if cb < 1.0 {
-        fb_col -= 1;
-        while fb_col > fa && cov(qx(fb_col - 1)) < 1.0 {
-            fb_col -= 1;
+        if a > b {
+            b = a;
         }
-    }
-    if fa > fb_col {
-        fb_col = fa;
+        fa = a;
+        fb_col = b;
     }
     let (mut qa, mut qb) = (y0, y1);
-    let mut da;
-    loop {
-        if qa >= qb {
+    let (ra, rb);
+    let (mut qy_a, mut qy_b) = (0.0, 0.0);
+    if h >= 0.0 && yi as f32 == y && hi as f32 == h {
+        let a = yi.clamp(0, fb.height as i64) as usize;
+        let b = (yi + hi).clamp(0, fb.height as i64) as usize;
+        if a >= b {
             return true;
         }
-        da = cov(qy(qa));
-        if da != 0.0 {
-            break;
+        qa = a;
+        qb = b;
+        ra = a;
+        rb = b;
+    } else {
+        loop {
+            if qa >= qb {
+                return true;
+            }
+            let q = qy(qa);
+            if q < 0.5 {
+                qy_a = q;
+                break;
+            }
+            qa += 1;
         }
-        qa += 1;
-    }
-    let mut db;
-    loop {
-        db = cov(qy(qb - 1));
-        if db != 0.0 {
-            break;
+        loop {
+            if qb - 1 == qa {
+                qy_b = qy_a;
+                break;
+            }
+            let q = qy(qb - 1);
+            if q < 0.5 {
+                qy_b = q;
+                break;
+            }
+            qb -= 1;
         }
-        qb -= 1;
-    }
-    let (mut ra, mut rb) = (qa, qb);
-    if da < 1.0 {
-        ra += 1;
-        while ra < qb && cov(qy(ra)) < 1.0 {
-            ra += 1;
+        let (mut a, mut b) = (qa, qb);
+        if qy_a > -0.5 {
+            a += 1;
+            while a < qb && qy(a) > -0.5 {
+                a += 1;
+            }
         }
-    }
-    if db < 1.0 {
-        rb -= 1;
-        while rb > ra && cov(qy(rb - 1)) < 1.0 {
-            rb -= 1;
+        if qy_b > -0.5 {
+            b -= 1;
+            while b > a && qy(b - 1) > -0.5 {
+                b -= 1;
+            }
         }
-    }
-    if ra > rb {
-        rb = ra;
+        if a > b {
+            b = a;
+        }
+        ra = a;
+        rb = b;
     }
     if !clips.is_empty() && !clips_cover(clips, pa, qa, pb, qb) {
         return false;
@@ -498,15 +538,14 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
     };
     for row in qa..ra {
         let line = &mut fb.pixels[row * width..];
-        let qy = qy(row);
+        let qy = if row == qa { qy_a } else { qy(row) };
         for col in pa..pb {
             edge(line, col, qy);
         }
     }
-    let sides = pa < fa || fb_col < pb;
-    for row in ra..rb {
-        let line = &mut fb.pixels[row * width..];
-        if sides {
+    if pa < fa || fb_col < pb {
+        for row in ra..rb {
+            let line = &mut fb.pixels[row * width..];
             for col in pa..fa {
                 side(line, col);
             }
@@ -514,13 +553,15 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
             for col in fb_col..pb {
                 side(line, col);
             }
-        } else {
-            solid(&mut line[fa..fb_col], color);
+        }
+    } else {
+        for row in ra..rb {
+            solid(&mut fb.pixels[row * width + fa..row * width + fb_col], color);
         }
     }
     for row in rb..qb {
         let line = &mut fb.pixels[row * width..];
-        let qy = qy(row);
+        let qy = if row == qb - 1 { qy_b } else { qy(row) };
         // Full-x columns on a partial row share one distance: qx <= -0.5 leaves only qy.
         let mid = if fa < fb_col { cov(qy) } else { 0.0 };
         for col in pa..fa {
@@ -1041,10 +1082,26 @@ mod tests {
                 9 => (0.0, 0.0, w as f32 / s, h as f32 / s),
                 10 => (1.0 / s, 2.0 / s, 1.0 / s, 1.0 / s),
                 _ => {
-                    let x = (unit(next()) * 1.3 - 0.1) * (w as f32 / s);
-                    let y = (unit(next()) * 1.3 - 0.1) * (h as f32 / s);
-                    let rw = (unit(next()) * 0.8 - 0.05) * (w as f32 / s);
-                    let rh = (unit(next()) * 0.8 - 0.05) * (h as f32 / s);
+                    let mut x = (unit(next()) * 1.3 - 0.1) * (w as f32 / s);
+                    let mut y = (unit(next()) * 1.3 - 0.1) * (h as f32 / s);
+                    let mut rw = (unit(next()) * 0.8 - 0.05) * (w as f32 / s);
+                    let mut rh = (unit(next()) * 0.8 - 0.05) * (h as f32 / s);
+                    // Mix exact integer extents in with the fractional ones, as the columns are at 1x/2x.
+                    if k % 4 == 0 {
+                        x = x.round();
+                        rw = rw.round();
+                    }
+                    if k % 4 == 1 {
+                        y = y.round();
+                        rh = rh.round();
+                    }
+                    if k % 8 == 2 {
+                        x = x.round();
+                        rw = rw.round();
+                        y = y.round();
+                        rh = rh.round();
+                    }
+                    let _ = (&mut x, &mut y, &mut rw, &mut rh);
                     (x, y, rw, rh)
                 }
             };
