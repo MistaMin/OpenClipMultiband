@@ -207,7 +207,6 @@ pub fn settle_scales(scales: &mut [f32; HIST_LANES], targets: &[f32; HIST_LANES]
 /// The history in `r`: per lane the original (red where it was clipped off) and the result, the
 /// lane's ceiling and its name, each lane drawn to `scales`. Shared by the editor and the pop-out.
 pub fn paint_history(s: &mut Scene, t: &Theme, r: R, cols: &[HistCol], values: &[f32], scales: &[f32; HIST_LANES]) {
-    kit::plot(s, t, r);
     let n = active_bands_of(values);
     let right = r.0 + r.2 - 2.0;
     let m = cols.len().min((r.2 - 4.0).max(0.0) as usize);
@@ -741,6 +740,7 @@ impl ClipEditor {
         s.line(Point::new(px - 5.0, py + 5.0), Point::new(px + 4.0, py - 4.0), ink, 3.0);
         s.line(Point::new(px + 5.0, py - 5.0), Point::new(px + 6.5, py - 6.5), ink, 2.0);
         s.line(Point::new(px - 7.0, py + 7.0), Point::new(px - 5.5, py + 5.5), ink, 1.5);
+        kit::plot(s, t, HIST_RECT);
     }
 
     fn focused_param(&self) -> Option<usize> {

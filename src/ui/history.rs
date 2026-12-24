@@ -71,6 +71,7 @@ impl Editor for HistoryWindow {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
         layer.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg, t.bg, true);
+        super::kit::plot(&mut layer, t, self.plot());
         let mut live = Scene::new();
         paint_history(&mut live, t, self.plot(), &self.cols, &self.values, &self.scales);
         let damage = self.damage.pending();
