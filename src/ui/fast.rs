@@ -385,7 +385,7 @@ fn fill_rect(fb: &mut Framebuffer, clips: &[Clip], rect: Rect, top: Color, botto
 fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32, h: f32, color: Color) -> bool {
     let (cx, cy, hx, hy) = (x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5);
     let (x0, y0, x1, y1) = if clips.is_empty() {
-        let lo = |v: f32| ((v.floor() as i64) - 1).max(0) as usize;
+        let lo = |v: f32| ((v as i64) - 1).max(0) as usize;
         let hi = |v: f32| ((v.ceil() as i64) + 1).max(0) as usize;
         (lo(x), lo(y), hi(x + w).min(fb.width), hi(y + h).min(fb.height))
     } else {
@@ -489,6 +489,13 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
             blend(&mut line[col], color, c);
         }
     };
+    let side = |line: &mut [u32], col: usize| {
+        let qx = ((col as f32 + 0.5) - cx).abs() - hx;
+        let c = cov(qx);
+        if c > 0.0 {
+            blend(&mut line[col], color, c);
+        }
+    };
     for row in qa..ra {
         let line = &mut fb.pixels[row * width..];
         let qy = qy(row);
@@ -500,13 +507,12 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
     for row in ra..rb {
         let line = &mut fb.pixels[row * width..];
         if sides {
-            let qy = qy(row);
             for col in pa..fa {
-                edge(line, col, qy);
+                side(line, col);
             }
             solid(&mut line[fa..fb_col], color);
             for col in fb_col..pb {
-                edge(line, col, qy);
+                side(line, col);
             }
         } else {
             solid(&mut line[fa..fb_col], color);
@@ -516,12 +522,7 @@ fn fill_solid_rect(fb: &mut Framebuffer, clips: &[Clip], x: f32, y: f32, w: f32,
         let line = &mut fb.pixels[row * width..];
         let qy = qy(row);
         // Full-x columns on a partial row share one distance: qx <= -0.5 leaves only qy.
-        let mid = if fa < fb_col {
-            let d = if qy <= 0.0 { qy } else { (qy * qy).sqrt() };
-            cov(d)
-        } else {
-            0.0
-        };
+        let mid = if fa < fb_col { cov(qy) } else { 0.0 };
         for col in pa..fa {
             edge(line, col, qy);
         }
