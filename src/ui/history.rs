@@ -13,6 +13,10 @@ use super::theme::{load_theme, theme};
 use super::{lane_targets, paint_history, settle_scales, HISTORY_COLS};
 use crate::shared::{HistCol, Shared, HIST_LANES};
 
+/// Tests that render or set the device scale share one lock: the scale is process-wide.
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct HistoryWindow {
     shared: Arc<Shared>,
     size: (u32, u32),
@@ -21,13 +25,15 @@ pub struct HistoryWindow {
     cols: Vec<HistCol>,
     values: Vec<f32>,
     scales: [f32; HIST_LANES],
+    /// The scenes were built at another window's scale: set this window's before the next paint.
+    rescale: bool,
 }
 
 impl HistoryWindow {
     pub fn new(shared: Arc<Shared>) -> Self {
         let size = (900, 440);
         let values = shared.params();
-        Self { shared, size, canvas: SceneCanvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES] }
+        Self { shared, size, canvas: SceneCanvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES], rescale: false }
     }
 
     fn plot(&self) -> (f32, f32, f32, f32) {
@@ -72,6 +78,10 @@ impl Editor for HistoryWindow {
     }
 
     fn render(&mut self, scale: f32) -> Frame<'_> {
+        if self.rescale {
+            openplugin::dri::goodlookindri::hardware::set_device_scale(scale);
+        }
+        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let t = theme(load_theme());
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
@@ -81,7 +91,13 @@ impl Editor for HistoryWindow {
         let damage = self.damage.pending();
         let key = (u64::from(self.size.0) << 32) | u64::from(self.size.1);
         let frame = self.canvas.frame_damaged(scale, key, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        self.damage.clear();
+        // Built at another window's scale: from the next frame on at our own.
+        self.rescale = built_at != openplugin::dri::goodlookindri::hardware::device_scale();
+        if self.rescale {
+            self.damage.add_all();
+        } else {
+            self.damage.clear();
+        }
         frame
     }
 }
@@ -92,6 +108,7 @@ mod tests {
 
     #[test]
     fn resizes_and_draws_from_shared_state_alone() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = Arc::new(Shared::default());
         let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
         for c in col.iter_mut() {
@@ -109,6 +126,34 @@ mod tests {
         assert_eq!((f.width, f.height), (1400, 700));
         w.resize(10, 10);
         assert_eq!(w.size(), (360, 220), "kept above the minimum");
+    }
+
+    /// A window with history on it, as the scale tests need.
+    fn window_with_history() -> HistoryWindow {
+        let shared = Arc::new(Shared::default());
+        let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+        for c in col.iter_mut() {
+            *c = [-1.2, 1.2, -0.7, 0.7];
+        }
+        for _ in 0..2000 {
+            shared.push_history(&col);
+        }
+        let mut w = HistoryWindow::new(shared);
+        w.tick(1.0 / 30.0);
+        w
+    }
+
+    /// A frame after a scale change is a whole frame: the window repaints once more.
+    #[test]
+    fn a_scale_change_frame_is_a_whole_frame() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let w = window_with_history();
+        let _ = w.render(1.0);
+        let _ = w.render(2.0);
+        // A tick with nothing new asks for a frame.
+        w.tick(1.0 / 30.0);
+        assert!(w.damage().is_none(), "the window must ask for a frame");
     }
 
     /// A tick with no new data marks nothing, so the window keeps its frame.

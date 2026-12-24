@@ -893,12 +893,14 @@ pub fn dashed(s: &mut Scene, points: &[Point], on: f32, off: f32, c: C, width: f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::history::SCALE_LOCK;
     use goodlookindri_shell::raster::Framebuffer;
 
     /// Correctness gate (plugin-gui-performance): column fill matches fill_poly (mean channel
     /// difference < 0.5) and shows no seams inside a flat translucent band.
     #[test]
     fn column_fill_matches_the_polygon() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (w, h, scale) = (240usize, 120usize, 2.0f32);
         let (fw, fh) = ((w as f32 * scale) as usize, (h as f32 * scale) as usize);
         let pts: Vec<Point> = (0..48).map(|i| {
