@@ -25,9 +25,11 @@ impl<const CAP: usize> Default for Window<CAP> {
     }
 }
 impl<const CAP: usize> Window<CAP> {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn put(&mut self, history: usize, x: &[f32]) {
         self.samples[history..history + x.len()].copy_from_slice(x);
     }
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn finish(&mut self, history: usize, n: usize) {
         self.samples.copy_within(n..n + history, 0);
     }
@@ -49,7 +51,8 @@ fn pairs<const M: usize>(acc: &mut [f32; LANES], x: &[f32], taps: &[f32; M], a: 
     }
 }
 
-#[inline(never)]
+#[cfg_attr(not(target_arch = "x86_64"), inline(never))]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn pairs_out<const M: usize>(
     acc: &mut [f32; LANES],
     x: &[f32],
@@ -61,6 +64,7 @@ fn pairs_out<const M: usize>(
 }
 
 impl<const CAP: usize> Window<CAP> {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
         let n = x.len();
         self.put(2 * M, x);
@@ -90,6 +94,7 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn apply<const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
@@ -141,6 +146,7 @@ struct FrameSettings {
     release: f32,
 }
 impl FrameSettings {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn primitive(self, x: f64) -> f64 {
         let ceiling = self.ceiling as f64;
         let width = self.width as f64;
@@ -155,6 +161,7 @@ impl FrameSettings {
             + d * d * (0.5 + t * t * (-0.25 + 0.1 * t))
             + ceiling * (a - (ceiling + width)).max(0.0)
     }
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn mean(self, mid: f32, half: f32) -> f32 {
         if mid.abs() + half <= self.ceiling - self.width {
             return mid;
@@ -169,7 +176,8 @@ impl FrameSettings {
         let (mid, half) = (mid as f64, half as f64);
         ((self.primitive(mid + half) - self.primitive(mid - half)) / (2.0 * half)) as f32
     }
-    #[inline]
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
     fn clip(self, x: f32) -> f32 {
         let a = x.abs();
         let knee = self.ceiling - self.width;
@@ -193,6 +201,7 @@ struct Channel {
 }
 
 impl Channel {
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn render(
         &mut self,
         x: &mut [f32],
@@ -289,6 +298,7 @@ impl PeakDetector {
             half: std::array::from_fn(|i| h(i as f64 - 15.5)),
         }
     }
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn detect(&self, x: &[f32; TILE + 31], peak: &mut [f32], last: &mut f32) {
         let n = peak.len();
         for c in 0..TILE / LANES {
@@ -384,6 +394,7 @@ impl Master {
         }
     }
     // Five forecast gain values spread the attack across the look-ahead.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn gain(&mut self, peak: f32, c: f32, release: f32) -> f32 {
         let required = (0.996 * c / peak.max(1e-12)).min(1.0);
         self.envelope =
@@ -393,6 +404,7 @@ impl Master {
         self.cursor = (self.cursor + 1) % GAIN_TAPS;
         (self.gain_sum / GAIN_TAPS as f64) as f32
     }
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn coefficients(&self) -> FrameSettings {
         let c = self.current.ceiling;
         let w = c * (0.035 + 0.40 * self.current.shape);
@@ -714,25 +726,35 @@ mod lanes_test {
                 v * 3.0
             }
         };
-        let n = 4096;
-        let left: Vec<f32> = (0..n).map(|_| next()).collect();
-        let right: Vec<f32> = (0..n).map(|_| next()).collect();
-        let setup = || {
-            let mut e = Master::new();
-            e.prepare(48_000.0, 512);
-            e.set(0.7, 0.4, 0.6);
-            e
-        };
-        let (mut plain, mut fused, mut dispatch) = (setup(), setup(), setup());
-        let (mut lp, mut rp) = (left.clone(), right.clone());
-        let (mut lf, mut rf) = (left.clone(), right.clone());
-        let (mut ld, mut rd) = (left, right);
-        plain.run(&mut lp, &mut rp);
-        // SAFETY: Rosetta or the CPU reports FMA, and the check above returned otherwise.
-        unsafe { fused.process_fma(&mut lf, &mut rf) };
-        dispatch.process(&mut ld, &mut rd);
-        assert!(same(&lp, &lf) && same(&rp, &rf), "process_fma output");
-        assert!(same(&lp, &ld) && same(&rp, &rd), "process output");
+        for rate in [44_100.0, 48_000.0] {
+            for (c, shape, character) in [(0.01, 0.0, 1.0), (0.47, 1.0, 0.0), (1.0, 0.5, 0.5)] {
+                let n = 4096;
+                let left: Vec<f32> = (0..n).map(|_| next()).collect();
+                let right: Vec<f32> = (0..n).map(|_| next()).collect();
+                let setup = || {
+                    let mut e = Master::new();
+                    e.prepare(rate, 512);
+                    e.set(c, shape, character);
+                    e
+                };
+                let (mut plain, mut fused, mut dispatch) = (setup(), setup(), setup());
+                let (mut lp, mut rp) = (left.clone(), right.clone());
+                let (mut lf, mut rf) = (left.clone(), right.clone());
+                let (mut ld, mut rd) = (left, right);
+                plain.run(&mut lp, &mut rp);
+                // SAFETY: Rosetta or the CPU reports FMA, and the check above returned otherwise.
+                unsafe { fused.process_fma(&mut lf, &mut rf) };
+                dispatch.process(&mut ld, &mut rd);
+                assert!(
+                    same(&lp, &lf) && same(&rp, &rf),
+                    "process_fma output rate={rate} c={c}"
+                );
+                assert!(
+                    same(&lp, &ld) && same(&rp, &rd),
+                    "process output rate={rate} c={c}"
+                );
+            }
+        }
     }
 }
 
