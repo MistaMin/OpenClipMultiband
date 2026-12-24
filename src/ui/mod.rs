@@ -1025,11 +1025,12 @@ impl Editor for ClipEditor {
         self.paint_live(&mut live);
         let damage = self.damage.pending();
         let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
-        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
+        let mut own = built_at;
+        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| { own = openplugin::dri::goodlookindri::hardware::device_scale(); dl.append(live) }, damage);
         self.layer_key = Some(h);
         // Built at another scale: from the next frame on at our own.
-        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() {
-            self.own_scale = (scale, openplugin::dri::goodlookindri::hardware::device_scale());
+        if built_at != own {
+            self.own_scale = (scale, own);
             self.damage.add_all();
         } else {
             self.damage.clear();
