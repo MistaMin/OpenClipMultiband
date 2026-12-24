@@ -49,6 +49,17 @@ fn pairs<const M: usize>(acc: &mut [f32; LANES], x: &[f32], taps: &[f32; M], a: 
     }
 }
 
+#[inline(never)]
+fn pairs_out<const M: usize>(
+    acc: &mut [f32; LANES],
+    x: &[f32],
+    taps: &[f32; M],
+    a: usize,
+    b: usize,
+) {
+    pairs(acc, x, taps, a, b);
+}
+
 impl<const CAP: usize> Window<CAP> {
     fn interpolate<const M: usize>(&mut self, x: &[f32], out: &mut [f32], taps: &[f32; M]) {
         let n = x.len();
@@ -109,8 +120,8 @@ impl<const CAP: usize> Decimator<CAP> {
                 for j in 0..LANES {
                     y[j] = centre * cwin[j];
                 }
-                pairs(&mut y, ewin, even, m - 1, m + 1);
-                pairs(&mut y, owin, odd, m - 1, m);
+                pairs_out(&mut y, ewin, even, m - 1, m + 1);
+                pairs_out(&mut y, owin, odd, m - 1, m);
                 for (o, &v) in out.iter_mut().zip(&y) {
                     *o = v;
                 }
