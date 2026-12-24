@@ -1591,7 +1591,7 @@ mod tests {
                 let _ = pop.render(1.0);
             }
         }
-        assert!(frames >= 1 && frames <= 3, "the page asked for {frames} frames");
+        assert!((1..=3).contains(&frames), "the page asked for {frames} frames");
         let mut fresh = editor(4);
         fresh.bind(Some(shared.clone() as EditorState));
         fresh.tick(dt);
