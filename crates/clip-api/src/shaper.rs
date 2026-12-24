@@ -203,6 +203,10 @@ pub const OS_LABELS: &[&str] = &["1x", "4x", "8x", "16x", "32x", "64x"];
 const OS_STAGES: [usize; 6] = [0, 2, 3, 4, 5, 6];
 const MAX_STAGES: usize = 6;
 const MAX_FACTOR: usize = 1 << MAX_STAGES;
+/// Host samples per pass through the oversampling filters.
+const TILE: usize = 32;
+/// Output samples computed side by side in one filter pass.
+const LANES: usize = 16;
 
 impl Aa {
     pub fn from_index(i: usize) -> Self {
@@ -390,58 +394,90 @@ fn halfband(low_rate: f64, max_m: usize) -> Vec<f32> {
     g.into_iter().map(|v| v as f32).collect()
 }
 
+/// `LANES` neighbouring outputs of a FIR whose newest input for lane 0 is `x[at]`. Each lane adds its
+/// products in tap order from -0.0, as the one-output `Iterator::sum` did, so every bit is the same.
+#[inline(always)]
+fn fir(g: &[f32], x: &[f32], at: usize) -> [f32; LANES] {
+    let mut acc = [-0.0f32; LANES];
+    for (k, &g) in g.iter().enumerate() {
+        for (a, w) in acc.iter_mut().zip(&x[at - k..at - k + LANES]) {
+            *a += g * w;
+        }
+    }
+    acc
+}
+
+/// Keeps the newest `tail` samples of the `tail + n` in `x` (history, then the `n` just written) as history.
+fn keep(x: &mut [f32], tail: usize, n: usize) {
+    x.copy_within(n..n + tail, 0);
+}
+
 /// Polyphase half-band interpolator by 2. Delay `branch.len() - 1` high-rate samples.
 struct Up {
     g: Vec<f32>,
-    buf: Vec<f32>,
-    pos: usize,
+    /// History, then the input of the current call.
+    x: Vec<f32>,
 }
 
 impl Up {
-    fn new(branch: &[f32]) -> Self {
-        let l = branch.len();
-        Self { g: branch.iter().map(|v| 2.0 * v).collect(), buf: vec![0.0; 2 * l], pos: 0 }
+    /// For up to `max` input samples a call.
+    fn new(branch: &[f32], max: usize) -> Self {
+        Self { g: branch.iter().map(|v| 2.0 * v).collect(), x: vec![0.0; branch.len() + max + LANES] }
     }
     fn clear(&mut self) {
-        self.buf.fill(0.0);
+        self.x.fill(0.0);
     }
-    #[inline]
-    fn tick(&mut self, x: f32) -> (f32, f32) {
-        let l = self.g.len();
-        self.pos = if self.pos == 0 { l - 1 } else { self.pos - 1 };
-        self.buf[self.pos] = x;
-        self.buf[self.pos + l] = x;
-        let w = &self.buf[self.pos..self.pos + l];
-        (self.g.iter().zip(w).map(|(a, b)| a * b).sum(), w[l / 2 - 1])
+    /// `out` gets, per input, the filter's output and the delayed input, twice as many samples as `x`.
+    fn run(&mut self, x: &[f32], out: &mut [f32]) {
+        let (t, n) = (self.g.len() - 1, x.len());
+        self.x[t..t + n].copy_from_slice(x);
+        let mid = t + 1 - self.g.len() / 2;
+        for (j, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
+            let j = j * LANES;
+            let e = fir(&self.g, &self.x, t + j);
+            let o = &self.x[mid + j..mid + j + LANES];
+            for ((d, e), o) in out.as_chunks_mut::<2>().0.iter_mut().zip(e).zip(o) {
+                (d[0], d[1]) = (e, *o);
+            }
+        }
+        keep(&mut self.x, t, n);
     }
 }
 
 /// Polyphase half-band decimator by 2. Delay `branch.len() - 1` high-rate samples.
 struct Down {
     g: Vec<f32>,
+    /// History, then the even and odd inputs of the current call.
     even: Vec<f32>,
     odd: Vec<f32>,
-    pos: usize,
 }
 
 impl Down {
-    fn new(branch: &[f32]) -> Self {
-        let l = branch.len();
-        Self { g: branch.to_vec(), even: vec![0.0; 2 * l], odd: vec![0.0; 2 * l], pos: 0 }
+    /// For up to `max` output samples a call.
+    fn new(branch: &[f32], max: usize) -> Self {
+        let l = branch.len() + max + LANES;
+        Self { g: branch.to_vec(), even: vec![0.0; l], odd: vec![0.0; l] }
     }
     fn clear(&mut self) {
         self.even.fill(0.0);
         self.odd.fill(0.0);
     }
-    #[inline]
-    fn tick(&mut self, e: f32, o: f32) -> f32 {
-        let l = self.g.len();
-        self.pos = if self.pos == 0 { l - 1 } else { self.pos - 1 };
-        self.even[self.pos] = e;
-        self.even[self.pos + l] = e;
-        self.odd[self.pos] = o;
-        self.odd[self.pos + l] = o;
-        self.g.iter().zip(&self.even[self.pos..self.pos + l]).map(|(a, b)| a * b).sum::<f32>() + 0.5 * self.odd[self.pos + l / 2]
+    /// `x` holds (even, odd) input pairs; `out` gets one output per pair, half as many samples.
+    fn run(&mut self, x: &[f32], out: &mut [f32]) {
+        let (t, n) = (self.g.len() - 1, x.len() / 2);
+        for ((x, e), o) in x.as_chunks::<2>().0.iter().zip(&mut self.even[t..]).zip(&mut self.odd[t..]) {
+            (*e, *o) = (x[0], x[1]);
+        }
+        let mid = t - self.g.len() / 2;
+        for (j, out) in out[..n].chunks_mut(LANES).enumerate() {
+            let j = j * LANES;
+            let e = fir(&self.g, &self.even, t + j);
+            for ((d, e), o) in out.iter_mut().zip(e).zip(&self.odd[mid + j..mid + j + LANES]) {
+                *d = e + 0.5 * o;
+            }
+        }
+        keep(&mut self.even, t, n);
+        keep(&mut self.odd, t, n);
     }
 }
 
@@ -459,6 +495,8 @@ pub struct Shaped<S: Shaper> {
     fs: f64,
     up: [Vec<Up>; 2],
     down: [Vec<Down>; 2],
+    /// Work space of `process`: one tile at the top rate, twice per channel.
+    tile: [Vec<f32>; 4],
     /// Delay of each stage's up (and of its down) filter, in that stage's samples.
     stage_delay: Vec<usize>,
     ach: [AaChan; 2],
@@ -482,6 +520,7 @@ impl<S: Shaper> Shaped<S> {
             fs: 48_000.0,
             up: [Vec::new(), Vec::new()],
             down: [Vec::new(), Vec::new()],
+            tile: Default::default(),
             stage_delay: Vec::new(),
             ach: [AaChan::new(1), AaChan::new(1)],
             pad: [[0.0; MAX_FACTOR]; 2],
@@ -563,8 +602,9 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
         self.fs = if sample_rate.is_finite() && sample_rate >= 8_000.0 { sample_rate as f64 } else { 48_000.0 };
         let branches: Vec<Vec<f32>> = (1..=MAX_STAGES).map(|s| halfband(self.fs * (1u64 << (s - 1)) as f64, if s == 1 { 47 } else { 31 })).collect();
         self.stage_delay = branches.iter().map(|b| b.len() - 1).collect();
-        self.up = std::array::from_fn(|_| branches.iter().map(|b| Up::new(b)).collect());
-        self.down = std::array::from_fn(|_| branches.iter().map(|b| Down::new(b)).collect());
+        self.up = std::array::from_fn(|_| branches.iter().enumerate().map(|(s, b)| Up::new(b, TILE << s)).collect());
+        self.down = std::array::from_fn(|_| branches.iter().enumerate().map(|(s, b)| Down::new(b, TILE << s)).collect());
+        self.tile = std::array::from_fn(|_| vec![0.0; TILE * MAX_FACTOR]);
         let max_rate = self.fs * MAX_FACTOR as f64;
         let cap = (max_rate * 2e-3).round() as usize + 1;
         self.ach = [AaChan::new(cap), AaChan::new(cap)];
@@ -608,22 +648,16 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         let st = self.stages;
-        let mut a = [[0.0f32; MAX_FACTOR]; 2];
-        let mut b = [[0.0f32; MAX_FACTOR]; 2];
-        for i in 0..n {
-            if st == 0 {
-                let y = self.frame([left[i] as f64, right[i] as f64]);
-                (left[i], right[i]) = (y[0] as f32, y[1] as f32);
-                continue;
-            }
-            (a[0][0], a[1][0]) = (left[i], right[i]);
-            let mut len = 1;
+        let mut tile = std::mem::take(&mut self.tile);
+        let [a0, a1, b0, b1] = &mut tile;
+        let (mut a, mut b) = ([&mut a0[..], &mut a1[..]], [&mut b0[..], &mut b1[..]]);
+        for (left, right) in left[..n].chunks_mut(TILE).zip(right[..n].chunks_mut(TILE)) {
+            let mut len = left.len();
+            a[0][..len].copy_from_slice(left);
+            a[1][..len].copy_from_slice(right);
             for s in 0..st {
                 for c in 0..2 {
-                    for j in 0..len {
-                        let (e, o) = self.up[c][s].tick(a[c][j]);
-                        (b[c][2 * j], b[c][2 * j + 1]) = (e, o);
-                    }
+                    self.up[c][s].run(&a[c][..len], b[c]);
                 }
                 std::mem::swap(&mut a, &mut b);
                 len *= 2;
@@ -634,16 +668,16 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
                 (*x0, *x1) = (y[0] as f32, y[1] as f32);
             }
             for s in (0..st).rev() {
-                len /= 2;
                 for c in 0..2 {
-                    for j in 0..len {
-                        b[c][j] = self.down[c][s].tick(a[c][2 * j], a[c][2 * j + 1]);
-                    }
+                    self.down[c][s].run(&a[c][..len], b[c]);
                 }
                 std::mem::swap(&mut a, &mut b);
+                len /= 2;
             }
-            (left[i], right[i]) = (a[0][0], a[1][0]);
+            left.copy_from_slice(&a[0][..len]);
+            right.copy_from_slice(&a[1][..len]);
         }
+        self.tile = tile;
     }
 }
 
@@ -845,6 +879,41 @@ mod tests {
         }
         for (aa, os) in [(0, 0), (1, 0), (2, 0), (0, 2)] {
             assert_eq!(run(true, aa, os, &x, &pts), run(false, aa, os, &x, &pts), "{aa} {os}");
+        }
+    }
+
+    #[test]
+    fn fir_lanes_add_their_products_like_the_plain_sum() {
+        let g: Vec<f32> = (0..9).map(|k| (k as f32 * 0.37).cos()).collect();
+        let x: Vec<f32> = (0..40).map(|i| (i as f32 * 0.71).sin() * 3.0 - 0.4).collect();
+        let at = 20;
+        for (l, lane) in fir(&g, &x, at).into_iter().enumerate() {
+            let plain: f32 = g.iter().enumerate().map(|(k, g)| g * x[at + l - k]).sum();
+            assert_eq!(lane.to_bits(), plain.to_bits(), "lane {l}");
+        }
+    }
+
+    #[test]
+    fn any_block_split_gives_the_one_sample_bits() {
+        let x: Vec<f32> = (0..700).map(|i| 1.5 * (i as f32 * 0.05).sin() + 0.2 * (i as f32 * 1.7).cos()).collect();
+        let run = |os: usize, blocks: &[usize]| {
+            let mut e = make();
+            e.prepare(48_000.0, 512);
+            e.set_quality(0, os);
+            e.set(0.8, 0.5, 0.5);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            let mut at = 0;
+            for &n in blocks {
+                e.process(&mut l[at..at + n], &mut r[at..at + n]);
+                at += n;
+            }
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            (bits(&l), bits(&r))
+        };
+        let ones = vec![1usize; 700];
+        let split: [usize; 12] = [0, 1, 31, 33, 32, 7, 64, 100, 0, 5, 300, 127];
+        for (os, label) in OS_LABELS.iter().enumerate() {
+            assert!(run(os, &split) == run(os, &ones), "{label}");
         }
     }
 }
