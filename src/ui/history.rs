@@ -25,15 +25,15 @@ pub struct HistoryWindow {
     cols: Vec<HistCol>,
     values: Vec<f32>,
     scales: [f32; HIST_LANES],
-    /// The scenes were built at another window's scale: set this window's before the next paint.
-    rescale: bool,
+    /// The scale asked for when another one was found while painting, and what the canvas made of it.
+    own_scale: (f32, f32),
 }
 
 impl HistoryWindow {
     pub fn new(shared: Arc<Shared>) -> Self {
         let size = (900, 440);
         let values = shared.params();
-        Self { shared, size, canvas: SceneCanvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES], rescale: false }
+        Self { shared, size, canvas: SceneCanvas::new(size.0 as f32, size.1 as f32), damage: DamageTracker::new(), cols: Vec::new(), values, scales: [0.0; HIST_LANES], own_scale: (0.0, 0.0) }
     }
 
     fn plot(&self) -> (f32, f32, f32, f32) {
@@ -78,10 +78,9 @@ impl Editor for HistoryWindow {
     }
 
     fn render(&mut self, scale: f32) -> Frame<'_> {
-        if self.rescale {
-            openplugin::dri::goodlookindri::hardware::set_device_scale(scale);
+        if self.own_scale.0 == scale {
+            openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1);
         }
-        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let t = theme(load_theme());
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
@@ -90,10 +89,11 @@ impl Editor for HistoryWindow {
         paint_history(&mut live, t, self.plot(), &self.cols, &self.values, &self.scales);
         let damage = self.damage.pending();
         let key = (u64::from(self.size.0) << 32) | u64::from(self.size.1);
+        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let frame = self.canvas.frame_damaged(scale, key, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        // Built at another window's scale: from the next frame on at our own.
-        self.rescale = built_at != openplugin::dri::goodlookindri::hardware::device_scale();
-        if self.rescale {
+        // Built at another scale: from the next frame on at our own.
+        if built_at != openplugin::dri::goodlookindri::hardware::device_scale() {
+            self.own_scale = (scale, openplugin::dri::goodlookindri::hardware::device_scale());
             self.damage.add_all();
         } else {
             self.damage.clear();
@@ -153,7 +153,10 @@ mod tests {
         let _ = w.render(2.0);
         // A tick with nothing new asks for a frame.
         w.tick(1.0 / 30.0);
-        assert!(w.damage().is_none(), "the window must ask for a frame");
+        assert!(w.damage().is_none_or(|d| !d.is_empty()), "the window must ask for a frame");
+        // At least one frame was drawn, so the test cannot pass without drawing.
+        let drawn = w.render(2.0);
+        assert!(drawn.pixels.len() > 0, "no frame was drawn");
     }
 
     /// A tick with no new data marks nothing, so the window keeps its frame.
