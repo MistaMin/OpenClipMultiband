@@ -285,6 +285,7 @@ pub struct OpenClipMultiband {
     single_buf: [Vec<f32>; 2],
     dry_buf: [Vec<f32>; 2],
     pre: [Vec<f32>; 2],
+    ag_raw: [Vec<f32>; 2],
     pre_delay: [Delay; 2],
     sum: [Vec<f32>; 2],
     mono: Vec<f32>,
@@ -396,6 +397,7 @@ impl Default for OpenClipMultiband {
             single_buf: Default::default(),
             dry_buf: Default::default(),
             pre: Default::default(),
+            ag_raw: Default::default(),
             pre_delay: Default::default(),
             sum: Default::default(),
             mono: Vec::new(),
@@ -474,7 +476,8 @@ impl OpenClipMultiband {
         if self.dip <= 0.0 && self.topology_pending() {
             self.apply_topology();
         }
-        self.autogain.feed_raw(left, right);
+        self.ag_raw[0][..n].copy_from_slice(left);
+        self.ag_raw[1][..n].copy_from_slice(right);
 
         if steady(self.in_gain, self.in_gain_target, self.smooth) {
             let g = self.in_gain;
@@ -697,7 +700,8 @@ impl OpenClipMultiband {
             }
         }
         self.shared.peaks(peak_in, [peak(left), peak(right)]);
-        self.autogain.feed_out(left, right);
+        let [rl, rr] = &self.ag_raw;
+        self.autogain.feed(&rl[..n], &rr[..n], left, right);
 
         if self.delta_mix != 0.0 || delta_to != 0.0 {
             if self.delta_mix == delta_to {
@@ -809,7 +813,7 @@ impl Plugin for OpenClipMultiband {
         let buf = || vec![0.0f32; block];
         self.band_l = std::array::from_fn(|_| buf());
         self.band_r = std::array::from_fn(|_| buf());
-        for v in [&mut self.band_dry, &mut self.ref_raw, &mut self.single_buf, &mut self.dry_buf, &mut self.pre, &mut self.sum] {
+        for v in [&mut self.band_dry, &mut self.ref_raw, &mut self.single_buf, &mut self.dry_buf, &mut self.pre, &mut self.ag_raw, &mut self.sum] {
             *v = [buf(), buf()];
         }
         self.mono = buf();
