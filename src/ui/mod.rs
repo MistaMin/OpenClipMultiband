@@ -1020,6 +1020,7 @@ impl Editor for ClipEditor {
         if rebuild {
             self.paint_layer(&mut layer);
         }
+        let _one = fast::SCENE.lock().unwrap_or_else(|p| p.into_inner());
         if self.own_scale.0 == scale { openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1); }
         let mut live = Scene::new();
         self.paint_live(&mut live);

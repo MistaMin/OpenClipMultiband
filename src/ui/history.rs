@@ -87,6 +87,7 @@ impl Editor for HistoryWindow {
     }
 
     fn render(&mut self, scale: f32) -> Frame<'_> {
+        let _one = super::fast::SCENE.lock().unwrap_or_else(|p| p.into_inner());
         if self.own_scale.0 == scale {
             openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1);
         }
@@ -490,6 +491,31 @@ mod tests {
         let _ = fresh.render(3.0);
         let want = fresh.render(3.0);
         assert_eq!(last, want.pixels.to_vec(), "the capped pop-out's picture must equal a fresh window's second render");
+    }
+
+    /// While another thread holds SCENE, render waits; once released, its picture is right.
+    #[test]
+    fn render_waits_for_the_scene_lock_and_draws_the_right_picture() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let shared = shared_with_history();
+        let mut w = HistoryWindow::new(shared.clone());
+        w.tick(1.0 / 30.0);
+        let mut fresh = HistoryWindow::new(shared);
+        fresh.tick(1.0 / 30.0);
+        let _ = fresh.render(2.0);
+        let want = fresh.render(2.0).pixels.to_vec();
+        let held = crate::ui::fast::SCENE.lock().unwrap_or_else(|p| p.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let frame = w.render(2.0);
+            tx.send(frame.pixels.to_vec()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "render did not wait for SCENE");
+        drop(held);
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("render did not finish after SCENE was released");
+        handle.join().unwrap();
+        assert!(got == want, "the picture after waiting for SCENE differs from a fresh window's");
     }
 
     /// A tick with no new data marks nothing, so the window keeps its frame.

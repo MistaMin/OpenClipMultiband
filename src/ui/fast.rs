@@ -13,6 +13,9 @@ use openplugin::dri::DrawList;
 /// GoodLookin DRI's knob scale and device scale are process-wide; one canvas paints at a time.
 static PAINT: Mutex<()> = Mutex::new(());
 
+/// One window at a time, from setting the display scale to the end of its frame.
+pub static SCENE: Mutex<()> = Mutex::new(());
+
 /// A rectangle in device pixels, `x0..x1` by `y0..y1`.
 type PixelRect = (usize, usize, usize, usize);
 
