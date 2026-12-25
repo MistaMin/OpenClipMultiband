@@ -49,6 +49,14 @@ pub trait ClipEngine: Send {
     /// A drawn curve (`shaper::CURVE_POINTS` outputs, 0..=1 of the ceiling) in place of the
     /// algorithm's own, or `None` for the algorithm's curve. Never allocates.
     fn set_custom(&mut self, _points: Option<&[f32]>) {}
+    /// True when one zero sample leaves every state bit unchanged.
+    fn settled(&self) -> bool { false }
+    /// Ring and window contents: checked after the cheap settled() tests of every engine.
+    fn rings_settled(&self) -> bool { true }
+    /// Advances the state positions that a zero sample would move and that can be seen later.
+    fn advance_zero(&mut self, _frames: usize) {}
+    #[doc(hidden)]
+    fn perturb_settled(&mut self, _which: usize) -> bool { false }
 }
 
 pub mod shaper;

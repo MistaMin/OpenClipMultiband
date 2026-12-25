@@ -129,6 +129,18 @@ impl Delay {
         y
     }
 
+    /// True when every ring element equals the first; its position is invisible when uniform.
+    pub fn uniform(&self) -> bool {
+        self.buf.first().is_none_or(|f| self.buf.iter().all(|v| v.to_bits() == f.to_bits()))
+    }
+
+    #[doc(hidden)]
+    pub fn perturb_settled(&mut self) -> bool {
+        let Some(v) = self.buf.first_mut() else { return false };
+        *v = f32::from_bits(v.to_bits() ^ 1);
+        true
+    }
+
     /// Block version of `push`: processes a block of samples.
     pub fn run(&mut self, x: &mut [f32], d: usize) {
         let n = self.buf.len();
@@ -442,6 +454,45 @@ impl Clipper {
         self.engines[e].reset();
         for d in &mut self.pads[e] {
             d.buf.fill(0.0);
+        }
+    }
+
+    pub fn settled(&self) -> bool {
+        if self.prev.is_some() || self.active != self.wanted() || self.applied != self.effective() || self.dip != 1.0
+            || (0..3).any(|k| (self.set_to[k] - self.set_now[k]).abs() > 1e-5)
+            || !steady(self.drive, self.drive_target, self.smooth)
+        { return false; }
+        if !self.engines[self.active].settled() { return false; }
+        self.view[0].to_bits() == 0x8000_0000 && self.view[1].to_bits() == 0x8000_0000
+            && self.view[2].to_bits() == (-200.0f32).to_bits() && self.view[3].to_bits() == (-200.0f32).to_bits()
+            && self.meters.reduction_db.to_bits() == 0
+            && self.meters.band_reduction_db.iter().all(|v| v.to_bits() == 0)
+    }
+
+    pub fn rings_settled(&self) -> bool {
+        let e = self.active;
+        if !self.engines[e].rings_settled() { return false; }
+        let pad = self.pad_to().saturating_sub(self.lat[e]);
+        pad == 0 || self.pads[e].iter().all(|d| d.uniform())
+    }
+
+    pub fn advance_zero(&mut self, frames: usize) {
+        let e = self.active;
+        self.engines[e].advance_zero(frames);
+    }
+
+    #[doc(hidden)]
+    pub fn perturb_settled(&mut self, which: usize) -> bool {
+        match which {
+            0 => self.pads[self.active][0].perturb_settled(),
+            1 => { self.view[0] = f32::from_bits(self.view[0].to_bits() ^ 1); true }
+            2 => { self.meters.reduction_db = f32::from_bits(self.meters.reduction_db.to_bits() ^ 1); true }
+            3 => { self.drive = f32::from_bits(self.drive.to_bits() ^ (1u32 << 20)); true }
+            4 => { self.drive_target = f32::from_bits(self.drive_target.to_bits() ^ (1u32 << 20)); true }
+            5 => { self.set_to[0] = f32::from_bits(self.set_to[0].to_bits() ^ (1u32 << 20)); true }
+            6 => { self.dip = f32::from_bits(self.dip.to_bits() ^ (1u32 << 20)); true }
+            7 => { self.prev = if self.prev.is_some() { None } else { Some(self.active) }; true }
+            n => self.engines[self.active].perturb_settled(n - 8),
         }
     }
 }

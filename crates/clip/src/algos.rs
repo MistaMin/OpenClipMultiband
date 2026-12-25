@@ -74,6 +74,12 @@ impl Shaper for ExpKnee {
         let [c, shape, m] = self.g.cur;
         scaled(c, exp_knee(x / c, 0.10 + 0.85 * shape, m))
     }
+    fn settled(&self) -> bool {
+        self.g.settled()
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        if which == 0 { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); true } else { false }
+    }
 }
 
 // ------------------------------------------------------------------------------ Flint (hard clip)
@@ -129,6 +135,12 @@ impl Shaper for Hard {
     fn curve(&self, x: f64) -> Pt {
         let [c, shape, _] = self.g.cur;
         scaled(c, hard_knee(x / c, 0.2 * shape))
+    }
+    fn settled(&self) -> bool {
+        self.g.settled()
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        if which == 0 { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); true } else { false }
     }
 }
 
@@ -335,6 +347,41 @@ impl Shaper for SmoothClip {
     fn curve(&self, x: f64) -> Pt {
         let c = self.g.cur[0];
         scaled(c, hard_knee(x / c, 0.0))
+    }
+    fn settled(&self) -> bool {
+        let bits = self.g.cur.map(f64::to_bits);
+        if !self.g.settled() || self.held.0 != bits { return false; }
+        let zero = |b: u64| b == 0 || b == 0x8000_0000_0000_0000;
+        if !self.x.iter().all(|r| r[..=self.mask].iter().all(|v| zero(v.to_bits()))) { return false; }
+        let i = self.n & self.mask;
+        if self.x.iter().any(|r| !zero(r[i].to_bits())) { return false; }
+        let h = self.head & self.mask;
+        if self.head.wrapping_add(1) != self.tail || self.dq_t[h] != self.n.wrapping_sub(1) || self.dq_g[h].to_bits() != 1.0f64.to_bits() { return false; }
+        let gmin = 1.0f64;
+        let rel = if gmin < self.rel { gmin } else { self.rel + (1.0 - (-1.0 / (RELEASE_MS * 1e-3 * self.g.cur[2] * self.rate)).exp()) * (gmin - self.rel) };
+        if rel.to_bits() != self.rel.to_bits() { return false; }
+        let (q, k) = ((rel * ONE) as u64, self.k as u64);
+        if self.sum1 != q.wrapping_mul(k) || self.box1[..self.k].iter().any(|&v| v != q) { return false; }
+        self.sum2 == self.sum1.wrapping_mul(k) && self.box2[..self.k].iter().all(|&v| v == self.sum1)
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        let h = self.head & self.mask;
+        match which {
+            0 => { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); }
+            1 => { self.held.0[0] ^= 1; }
+            2 => { self.x[0][0] = f64::from_bits(self.x[0][0].to_bits() ^ 1); }
+            3 => { self.x[1][self.n & self.mask] = f64::from_bits(self.x[1][self.n & self.mask].to_bits() ^ 1); }
+            4 => { self.dq_t[h] ^= 1; }
+            5 => { self.dq_g[h] = f64::from_bits(self.dq_g[h].to_bits() ^ 1); }
+            6 => { self.rel = f64::from_bits(self.rel.to_bits() ^ 1); }
+            7 => { self.sum1 ^= 1; }
+            8 => { self.sum2 ^= 1; }
+            9 => { self.box1[0] ^= 1; }
+            10 => { self.box2[0] ^= 1; }
+            11 => { self.head ^= 1; }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -545,6 +592,20 @@ impl Shaper for ToneClip {
         }
         out
     }
+    fn settled(&self) -> bool {
+        let zero = |v: f64| v.to_bits() == 0 || v.to_bits() == 0x8000_0000_0000_0000;
+        self.g.settled() && self.st.iter().all(|ch| zero(ch[0]) && ch[1..].iter().all(|v| v.to_bits() == 0))
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        match which {
+            0 => { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); }
+            1 => { self.st[0][0] = f64::from_bits(self.st[0][0].to_bits() ^ 1); }
+            2 => { self.st[0][1] = f64::from_bits(self.st[0][1].to_bits() ^ 1); }
+            3 => { self.st[0][5] = f64::from_bits(self.st[0][5].to_bits() ^ 1); }
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl ToneClip {
@@ -644,6 +705,18 @@ impl Shaper for Ferro {
             out[ch] = o.clamp(-c, c);
         }
         out
+    }
+    fn settled(&self) -> bool {
+        self.g.settled() && self.st.iter().all(|ch| ch.iter().all(|v| v.to_bits() == 0))
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        match which {
+            0 => { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); }
+            1 => { self.st[0][0] = f64::from_bits(self.st[0][0].to_bits() ^ 1); }
+            2 => { self.st[0][1] = f64::from_bits(self.st[0][1].to_bits() ^ 1); }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -775,6 +848,18 @@ impl Shaper for Rail {
             out[ch] = st[1];
         }
         out
+    }
+    fn settled(&self) -> bool {
+        self.g.settled() && self.st.iter().all(|ch| ch.iter().all(|v| v.to_bits() == 0))
+    }
+    fn perturb_settled(&mut self, which: usize) -> bool {
+        match which {
+            0 => { self.g.cur[0] = f64::from_bits(self.g.cur[0].to_bits() ^ 1); }
+            1 => { self.st[0][0] = f64::from_bits(self.st[0][0].to_bits() ^ 1); }
+            2 => { self.st[0][1] = f64::from_bits(self.st[0][1].to_bits() ^ 1); }
+            _ => return false,
+        }
+        true
     }
 }
 

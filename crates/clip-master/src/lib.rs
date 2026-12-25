@@ -31,6 +31,9 @@ impl<const CAP: usize> Window<CAP> {
     fn finish(&mut self, history: usize, n: usize) {
         self.samples.copy_within(n..n + history, 0);
     }
+    fn zero_history(&self, history: usize) -> bool {
+        self.samples[..history].iter().all(|v| v.to_bits() == 0)
+    }
 }
 
 /// Neighbouring outputs computed side by side.
@@ -289,6 +292,9 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
+    fn zero_history(&self, history: usize) -> bool {
+        self.even.zero_history(history) && self.odd.zero_history(history)
+    }
     fn apply<const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
@@ -530,6 +536,61 @@ impl Master {
     }
 }
 
+impl Master {
+    pub fn settled_inner(&self) -> bool {
+        if !self.active
+            || (self.current.ceiling.to_bits(), self.current.shape.to_bits(), self.current.character.to_bits())
+                != (self.target.ceiling.to_bits(), self.target.shape.to_bits(), self.target.character.to_bits())
+        { return false; }
+        let release = 1.0 / (self.rate * (0.008 + 0.072 * self.current.character));
+        let required = (0.996 * self.current.ceiling / 0.0f32.max(1e-12)).min(1.0) as f64;
+        let env = required.min(self.envelope + release as f64 * (1.0 - self.envelope));
+        if env.to_bits() != self.envelope.to_bits() { return false; }
+        !self.gain_history.iter().any(|v| v.to_bits() != self.envelope.to_bits())
+    }
+
+    pub fn rings_settled_inner(&self) -> bool {
+        self.ch.iter().all(|ch| {
+            ch.up.zero_history(2 * OUTER.len())
+                && ch.inner_up.zero_history(2 * INNER.len())
+                && ch.top_up.zero_history(2 * TOP.len())
+                && ch.top_down.zero_history(2 * TOP.len())
+                && ch.inner_down.zero_history(2 * INNER.len())
+                && ch.down.zero_history(2 * OUTER.len())
+                && ch.intervals.zero_history(9)
+                && ch.audio.zero_history(31)
+                && ch.last_quarter.to_bits() == 0
+        })
+    }
+
+    pub fn perturb_settled_inner(&mut self, which: usize) -> bool {
+        let bit = |v: &mut f32| *v = f32::from_bits(v.to_bits() ^ 1);
+        match which {
+            0 => self.active = !self.active,
+            1 => self.current.ceiling = f32::from_bits(self.current.ceiling.to_bits() ^ (1 << 20)),
+            2 => self.current.shape = f32::from_bits(self.current.shape.to_bits() ^ (1 << 20)),
+            3 => self.current.character = f32::from_bits(self.current.character.to_bits() ^ (1 << 20)),
+            4 => self.target.ceiling = f32::from_bits(self.target.ceiling.to_bits() ^ (1 << 20)),
+            5 => self.envelope = f64::from_bits(self.envelope.to_bits() ^ (1u64 << 40)),
+            6 => self.gain_history[0] = f64::from_bits(self.gain_history[0].to_bits() ^ 1),
+            7 => bit(&mut self.ch[0].up.samples[0]),
+            8 => bit(&mut self.ch[0].inner_up.samples[0]),
+            9 => bit(&mut self.ch[0].top_up.samples[0]),
+            10 => bit(&mut self.ch[0].top_down.even.samples[0]),
+            11 => bit(&mut self.ch[0].top_down.odd.samples[0]),
+            12 => bit(&mut self.ch[0].inner_down.even.samples[0]),
+            13 => bit(&mut self.ch[0].inner_down.odd.samples[0]),
+            14 => bit(&mut self.ch[0].down.even.samples[0]),
+            15 => bit(&mut self.ch[0].down.odd.samples[0]),
+            16 => bit(&mut self.ch[0].intervals.samples[0]),
+            17 => bit(&mut self.ch[0].audio.samples[0]),
+            18 => bit(&mut self.ch[0].last_quarter),
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl ClipEngine for Master {
     fn name(&self) -> &'static str {
         "Master 8x"
@@ -578,6 +639,9 @@ impl ClipEngine for Master {
     fn latency(&self) -> usize {
         36 + 5 + 2 + 1 + FORECAST_DELAY
     }
+    fn settled(&self) -> bool { self.settled_inner() }
+    fn rings_settled(&self) -> bool { self.rings_settled_inner() }
+    fn perturb_settled(&mut self, which: usize) -> bool { self.perturb_settled_inner(which) }
     fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
