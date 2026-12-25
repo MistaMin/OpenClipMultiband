@@ -23,6 +23,7 @@ fn bit_reverse(re: &mut [f32], im: &mut [f32]) {
 }
 
 /// In-place radix-2 FFT of `re` + i`im` (length a power of two).
+#[cfg(test)]
 pub fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
@@ -99,11 +100,14 @@ pub struct Spectrum {
 
 pub const SPECTRUM_FLOOR: f32 = -120.0;
 
+/// How fast a band falls when its input level drops, in dB per second.
+pub const DECAY_DB_S: f32 = 40.0;
+
 impl Spectrum {
     pub fn new(size: usize, bands: usize, lo: f32, hi: f32) -> Self {
         let size = size.next_power_of_two();
         let window = (0..size).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / size as f32).cos()).collect();
-        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, tw: twiddles(size), edges: vec![(0, 0); bands], edges_at: f32::NAN, levels: vec![SPECTRUM_FLOOR; bands], last: vec![0.0; size], last_valid: false, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: 40.0 }
+        Self { lo, hi, db: vec![SPECTRUM_FLOOR; bands], window, tw: twiddles(size), edges: vec![(0, 0); bands], edges_at: f32::NAN, levels: vec![SPECTRUM_FLOOR; bands], last: vec![0.0; size], last_valid: false, re: vec![0.0; size], im: vec![0.0; size], smooth: 6.0, decay_db_s: DECAY_DB_S }
     }
 
     /// No peak hold: every update reads the newest window as it is (for comparing two spectra).
@@ -113,6 +117,7 @@ impl Spectrum {
     }
 
     /// The frequency of band `i`.
+    #[cfg(test)]
     pub fn freq(&self, i: usize) -> f32 {
         let n = self.db.len().max(2) - 1;
         self.lo * (self.hi / self.lo).powf(i as f32 / n as f32)

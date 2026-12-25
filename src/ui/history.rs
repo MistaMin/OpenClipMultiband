@@ -31,7 +31,7 @@ pub struct HistoryWindow {
     scales: [f32; HIST_LANES],
     /// The theme of the last tick.
     theme: ThemeId,
-    /// The scale asked for when another one was found while painting, and what the canvas made of it.
+    /// The scale asked for when another one was found while painting or the first frame at a new scale, and what the canvas made of it.
     own_scale: (f32, f32),
 }
 

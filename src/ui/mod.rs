@@ -304,7 +304,7 @@ pub struct ClipEditor {
     keys_active: bool,
     canvas: fast::Canvas,
     damage: DamageTracker,
-    /// The scale asked for when another one was found while painting, and what the canvas made of it.
+    /// The scale asked for when another one was found while painting or the first frame at a new scale, and what the canvas made of it.
     own_scale: (f32, f32),
     /// The open Algorithm or Anti-Alias list.
     popover: Option<kit::Popover>,
@@ -987,7 +987,7 @@ impl Editor for ClipEditor {
                 dirty = true;
             } else {
                 // No band moved: where a fall would move it, each band equals its input level.
-                let fall = 40.0 * dt.max(0.0);
+                let fall = analyser::DECAY_DB_S * dt.max(0.0);
                 self.spec_rest = dt > 0.0 && old.iter().flatten().all(|&x| x - fall < x);
             }
         }
