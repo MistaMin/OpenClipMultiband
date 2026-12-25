@@ -506,11 +506,14 @@ mod tests {
         let _ = fresh.render(2.0);
         let want = fresh.render(2.0).pixels.to_vec();
         let held = crate::ui::fast::SCENE.lock().unwrap_or_else(|p| p.into_inner());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
             let frame = w.render(2.0);
             tx.send(frame.pixels.to_vec()).unwrap();
         });
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("render thread did not start");
         assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "render did not wait for SCENE");
         drop(held);
         let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("render did not finish after SCENE was released");
