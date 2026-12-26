@@ -805,9 +805,12 @@ impl OpenClipMultiband {
                     self.silent_ok = true;
                     self.silent_proven = false;
                 }
-            } else if let Some(period) = self.crossover.silent_cycle() {
-                self.cross_period = period;
-                self.silent_proven = true;
+            } else if self.rest_settled() {
+                // Above 204.8 kHz the 10 ms bypass fade outlasts the 2048-sample tick; the template waits for rest too.
+                if let Some(period) = self.crossover.silent_cycle() {
+                    self.cross_period = period;
+                    self.silent_proven = true;
+                }
             }
         }
     }
@@ -2311,9 +2314,55 @@ mod tests {
     }
 
     #[test]
+    fn silence_skip_history_matches_no_skip_after_bypass_fade_at_384k() {
+        for ftz in [true, false] {
+            let _g = guard(ftz);
+            let mut on = OpenClipMultiband::default();
+            let mut off = OpenClipMultiband::default();
+            off.skip_off = true;
+            for p in [&mut on, &mut off] {
+                p.set_param_index(P_OUT_CEILING_ON, 0.0);
+                p.set_param_index(P_XOVER_SLOPE, 0.0);
+                p.set_param_index(P_BAND_COUNT, 1.0);
+                p.set_param_index(P_XOVER_BASE, 8000.0);
+                p.prepare(384_000.0, 512, 2);
+            }
+            // Negative sound leaves the low band resting at -0; silence lets it settle and skip.
+            for _ in 0..8 {
+                let l = vec![-0.5f32; 512];
+                let (mut al, mut ar, mut bl, mut br) = (l.clone(), l.clone(), l.clone(), l.clone());
+                block(&mut on, &mut al, &mut ar);
+                block(&mut off, &mut bl, &mut br);
+            }
+            let mut blocks = 0usize;
+            while on.skipped == 0 && blocks < 400 {
+                let l = vec![0.0f32; 512];
+                let (mut al, mut ar, mut bl, mut br) = (l.clone(), l.clone(), l.clone(), l.clone());
+                block(&mut on, &mut al, &mut ar);
+                block(&mut off, &mut bl, &mut br);
+                blocks += 1;
+            }
+            assert!(on.skipped > 0, "silence did not skip");
+            // Rest in silence, then switch band 1's bypass on: the fade ends inside tick 2's block.
+            let before = on.skipped;
+            for p in [&mut on, &mut off] {
+                p.set_param_index(BANDS[0].bypass, 1.0);
+            }
+            for _ in 0..20 {
+                let l = vec![0.0f32; 512];
+                let (mut al, mut ar, mut bl, mut br) = (l.clone(), l.clone(), l.clone(), l.clone());
+                block(&mut on, &mut al, &mut ar);
+                block(&mut off, &mut bl, &mut br);
+            }
+            assert!(on.skipped > before, "skip did not resume after the bypass fade");
+            assert_shared_equal(&on, &off, &format!("384k bypass fade ftz {ftz}"));
+        }
+    }
+
+    #[test]
     fn silence_skip_tick_covers_the_largest_chain_latency() {
         let (mut largest, mut where_) = (0usize, String::new());
-        for rate in [8_000.0f32, 44_100.0, 48_000.0, 96_000.0] {
+        for rate in [8_000.0f32, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0, 768_000.0] {
             for algo in 0..6 {
                 for os in 0..6 {
                     for zero in [false, true] {

@@ -1103,8 +1103,11 @@ mod tests {
         flip64!(e.win.buf[0][0][0]);
         flip64!(e.win.sum[0][0]);
         flip32!(e.up[0][0].x[0]);
+        flip32!(e.up[0][1].x[0]);
         flip32!(e.down[0][0].even[0]);
         flip32!(e.down[0][0].odd[0]);
+        flip32!(e.down[0][1].even[0]);
+        flip32!(e.down[0][1].odd[0]);
         if e.pad_len > 0 {
             flip64!(e.pad[0][0]);
         }

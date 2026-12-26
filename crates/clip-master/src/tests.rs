@@ -320,6 +320,8 @@ fn settled_and_rings_reject_every_changed_state_bit() {
     flip32!(m.current.shape, 20);
     flip32!(m.current.character, 20);
     flip32!(m.target.ceiling, 20);
+    flip32!(m.target.shape, 20);
+    flip32!(m.target.character, 20);
     flip64!(m.envelope);
     flip64!(m.gain_history[0]);
     flip32!(m.ch[0].up.samples[0], 0);

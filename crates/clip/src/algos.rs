@@ -918,6 +918,7 @@ mod tests {
         flip_u64!(s, s.held.0[0]);
         flip64!(s, s.x[0][0]);
         flip64!(s, s.x[0][s.n & s.mask]);
+        flip64!(s, s.x[1][s.n & s.mask]);
         flip_usize!(s, s.dq_t[h]);
         flip64!(s, s.dq_g[h]);
         flip64!(s, s.rel);
