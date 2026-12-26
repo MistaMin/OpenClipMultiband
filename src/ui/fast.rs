@@ -57,6 +57,7 @@ impl Canvas {
         }
     }
 
+    #[cfg(test)]
     pub fn resize(&mut self, width: f32, height: f32) {
         let (width, height) = (width.max(1.0), height.max(1.0));
         if (width, height) != (self.width, self.height) {
@@ -158,7 +159,7 @@ impl Canvas {
     }
 }
 
-/// The scale a frame is drawn at: 1 to 4, lowered for a design too large for `MAX_PIXELS`.
+/// The scale a frame is drawn at: 0.25 to 4, lowered for a design too large for `MAX_PIXELS`.
 fn capped_scale(scale: f32, width: f32, height: f32) -> f32 {
     let scale = if scale.is_finite() { scale.clamp(0.25, 4.0) } else { 2.0 };
     scale.min((MAX_PIXELS / (width * height).max(1.0)).sqrt())
@@ -766,7 +767,7 @@ fn paint_line(fb: &mut Framebuffer, clips: &[Clip], a: Point, b: Point, hw: f32,
     }
 }
 
-/// Each segment is measured only at the pixels it can reach, a subset of what `poly_dist` measures.
+/// Each segment is measured only at the pixels it can reach, a subset of what the SDK's `poly_dist` measures.
 fn paint_polyline(fb: &mut Framebuffer, clips: &[Clip], pts: &[Point], closed: bool, hw: f32, color: Color) {
     let bb = bounds(pts);
     let bx = [bb[0] - hw, bb[1] - hw, bb[2] + hw, bb[3] + hw];
@@ -1104,7 +1105,6 @@ mod tests {
                         y = y.round();
                         rh = rh.round();
                     }
-                    let _ = (&mut x, &mut y, &mut rw, &mut rh);
                     (x, y, rw, rh)
                 }
             };

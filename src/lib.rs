@@ -701,6 +701,7 @@ impl OpenClipMultiband {
         }
         self.shared.peaks(peak_in, [peak(left), peak(right)]);
         let [rl, rr] = &self.ag_raw;
+        // The feed comes before the Delta difference: the output whose loudness is matched is the output before the difference.
         self.autogain.feed(&rl[..n], &rr[..n], left, right);
 
         if self.delta_mix != 0.0 || delta_to != 0.0 {

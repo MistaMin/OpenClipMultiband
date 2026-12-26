@@ -106,7 +106,7 @@ impl AutoGain {
         let n = raw_l.len().min(raw_r.len()).min(out_l.len()).min(out_r.len());
         let coef = self.avg_coef;
         for i in 0..n {
-            let x = [raw_l[i], raw_r[i], out_l[i], out_r[i]].map(|v| if v.is_finite() { f64::from(v) } else { 0.0 });
+            let x = [raw_l[i], raw_r[i], out_l[i], out_r[i]].map(|v| if v.is_finite() { f64::from(v) } else { 0.0 }); // ST-2: NaN would freeze the gain
             let y = bq4(&self.power.c[0], &mut self.power.z[0], x);
             let y = bq4(&self.power.c[1], &mut self.power.z[1], y);
             let rs = 0.0 + y[0] * y[0] + y[1] * y[1];
