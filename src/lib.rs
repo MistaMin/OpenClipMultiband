@@ -307,6 +307,7 @@ pub struct OpenClipMultiband {
     dip: f32,
     dip_step: f32,
     autogain: autogain::AutoGain,
+    offline: bool,
     delta: bool,
     delta_mix: f32,
     delta_step: f32,
@@ -415,6 +416,7 @@ impl Default for OpenClipMultiband {
             dip: 1.0,
             dip_step: 1.0,
             autogain: autogain::AutoGain::new(48_000.0, false),
+            offline: false,
             delta: false,
             delta_mix: 0.0,
             delta_step: 1.0,
@@ -441,6 +443,12 @@ impl OpenClipMultiband {
 
     fn topology_pending(&self) -> bool {
         self.zero != self.zero_want || self.bands_active != self.bands_want || self.slope_active != self.slope_want
+    }
+
+    /// An export starts with nothing learned before it, so each one is the same. Playback keeps what
+    /// Auto Gain has learned: hosts reset at every start and every seek.
+    fn restart_auto_gain(&mut self) {
+        self.autogain = autogain::AutoGain::new(self.sample_rate, self.values[P_AUTO_GAIN] >= 0.5);
     }
 
     fn apply_topology(&mut self) {
@@ -784,6 +792,13 @@ impl Plugin for OpenClipMultiband {
         self.shared.set_sample_rate(sr);
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        if offline && !self.offline {
+            self.restart_auto_gain();
+        }
+        self.offline = offline;
+    }
+
     fn reset(&mut self) {
         self.crossover.reset();
         for c in self.clippers() {
@@ -804,6 +819,9 @@ impl Plugin for OpenClipMultiband {
         self.out_gain = self.out_gain_target;
         self.blend = self.blend_target;
         self.mix = self.mix_target;
+        if self.offline {
+            self.restart_auto_gain();
+        }
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
