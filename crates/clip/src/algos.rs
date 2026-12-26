@@ -74,6 +74,9 @@ impl Shaper for ExpKnee {
         let [c, shape, m] = self.g.cur;
         scaled(c, exp_knee(x / c, 0.10 + 0.85 * shape, m))
     }
+    fn settled(&self) -> bool {
+        self.g.settled()
+    }
 }
 
 // ------------------------------------------------------------------------------ Flint (hard clip)
@@ -129,6 +132,9 @@ impl Shaper for Hard {
     fn curve(&self, x: f64) -> Pt {
         let [c, shape, _] = self.g.cur;
         scaled(c, hard_knee(x / c, 0.2 * shape))
+    }
+    fn settled(&self) -> bool {
+        self.g.settled()
     }
 }
 
@@ -335,6 +341,22 @@ impl Shaper for SmoothClip {
     fn curve(&self, x: f64) -> Pt {
         let c = self.g.cur[0];
         scaled(c, hard_knee(x / c, 0.0))
+    }
+    fn settled(&self) -> bool {
+        let bits = self.g.cur.map(f64::to_bits);
+        if !self.g.settled() || self.held.0 != bits { return false; }
+        let zero = |b: u64| b == 0 || b == 0x8000_0000_0000_0000;
+        if !self.x.iter().all(|r| r[..=self.mask].iter().all(|v| zero(v.to_bits()))) { return false; }
+        let i = self.n & self.mask;
+        if self.x.iter().any(|r| !zero(r[i].to_bits())) { return false; }
+        let h = self.head & self.mask;
+        if self.head.wrapping_add(1) != self.tail || self.dq_t[h] != self.n.wrapping_sub(1) || self.dq_g[h].to_bits() != 1.0f64.to_bits() { return false; }
+        let gmin = 1.0f64;
+        let rel = if gmin < self.rel { gmin } else { self.rel + (1.0 - (-1.0 / (RELEASE_MS * 1e-3 * self.g.cur[2] * self.rate)).exp()) * (gmin - self.rel) };
+        if rel.to_bits() != self.rel.to_bits() { return false; }
+        let (q, k) = ((rel * ONE) as u64, self.k as u64);
+        if self.sum1 != q.wrapping_mul(k) || self.box1[..self.k].iter().any(|&v| v != q) { return false; }
+        self.sum2 == self.sum1.wrapping_mul(k) && self.box2[..self.k].iter().all(|&v| v == self.sum1)
     }
 }
 
@@ -545,6 +567,10 @@ impl Shaper for ToneClip {
         }
         out
     }
+    fn settled(&self) -> bool {
+        let zero = |v: f64| v.to_bits() == 0 || v.to_bits() == 0x8000_0000_0000_0000;
+        self.g.settled() && self.st.iter().all(|ch| zero(ch[0]) && ch[1..].iter().all(|v| v.to_bits() == 0))
+    }
 }
 
 impl ToneClip {
@@ -644,6 +670,9 @@ impl Shaper for Ferro {
             out[ch] = o.clamp(-c, c);
         }
         out
+    }
+    fn settled(&self) -> bool {
+        self.g.settled() && self.st.iter().all(|ch| ch.iter().all(|v| v.to_bits() == 0))
     }
 }
 
@@ -776,6 +805,9 @@ impl Shaper for Rail {
         }
         out
     }
+    fn settled(&self) -> bool {
+        self.g.settled() && self.st.iter().all(|ch| ch.iter().all(|v| v.to_bits() == 0))
+    }
 }
 
 #[cfg(test)]
@@ -841,4 +873,78 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn settled_rejects_every_changed_state_bit() {
+        macro_rules! flip64 {
+            ($s:expr, $f:expr) => {{
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(!$s.settled(), "{}", stringify!($f));
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!($s.settled());
+            }};
+        }
+        macro_rules! flip_u64 {
+            ($s:expr, $f:expr) => {{
+                $f ^= 1;
+                assert!(!$s.settled(), "{}", stringify!($f));
+                $f ^= 1;
+                assert!($s.settled());
+            }};
+        }
+        macro_rules! flip_usize {
+            ($s:expr, $f:expr) => {{
+                $f ^= 1;
+                assert!(!$s.settled(), "{}", stringify!($f));
+                $f ^= 1;
+                assert!($s.settled());
+            }};
+        }
+        let mut s = ExpKnee::default();
+        s.set_rate(48_000.0);
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        flip64!(s, s.g.cur[0]);
+        let mut s = Hard::default();
+        s.set_rate(48_000.0);
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        flip64!(s, s.g.cur[0]);
+        let mut s = SmoothClip::default();
+        s.set_rate(48_000.0);
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        let h = s.head & s.mask;
+        flip64!(s, s.g.cur[0]);
+        flip_u64!(s, s.held.0[0]);
+        flip64!(s, s.x[0][0]);
+        flip64!(s, s.x[0][s.n & s.mask]);
+        flip_usize!(s, s.dq_t[h]);
+        flip64!(s, s.dq_g[h]);
+        flip64!(s, s.rel);
+        flip_u64!(s, s.sum1);
+        flip_u64!(s, s.sum2);
+        flip_u64!(s, s.box1[0]);
+        flip_u64!(s, s.box2[0]);
+        flip_usize!(s, s.head);
+        let mut s = ToneClip::default();
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        flip64!(s, s.g.cur[0]);
+        flip64!(s, s.st[0][0]);
+        flip64!(s, s.st[0][1]);
+        flip64!(s, s.st[0][5]);
+        let mut s = Ferro::default();
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        flip64!(s, s.g.cur[0]);
+        flip64!(s, s.st[0][0]);
+        flip64!(s, s.st[0][1]);
+        let mut s = Rail::default();
+        let _ = s.pre([0.0, 0.0]);
+        assert!(s.settled());
+        flip64!(s, s.g.cur[0]);
+        flip64!(s, s.st[0][0]);
+        flip64!(s, s.st[0][1]);
+    }
+
 }

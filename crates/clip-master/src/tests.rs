@@ -292,3 +292,50 @@ fn report() {
         println!("{}", bench::report(&ENGINES[0].1, shape, character));
     }
 }
+
+#[test]
+fn settled_and_rings_reject_every_changed_state_bit() {
+    let mut m = Master::new();
+    m.prepare(48_000.0, 512);
+    let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+    m.process(&mut l, &mut r);
+    assert!(m.settled_inner() && m.rings_settled_inner());
+    macro_rules! flip32 {
+        ($f:expr, $bit:expr) => {{
+            $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+            assert!(!(m.settled_inner() && m.rings_settled_inner()), "{}", stringify!($f));
+            $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+            assert!(m.settled_inner() && m.rings_settled_inner());
+        }};
+    }
+    macro_rules! flip64 {
+        ($f:expr) => {{
+            $f = f64::from_bits($f.to_bits() ^ (1u64 << 40));
+            assert!(!(m.settled_inner() && m.rings_settled_inner()), "{}", stringify!($f));
+            $f = f64::from_bits($f.to_bits() ^ (1u64 << 40));
+            assert!(m.settled_inner() && m.rings_settled_inner());
+        }};
+    }
+    flip32!(m.current.ceiling, 20);
+    flip32!(m.current.shape, 20);
+    flip32!(m.current.character, 20);
+    flip32!(m.target.ceiling, 20);
+    flip64!(m.envelope);
+    flip64!(m.gain_history[0]);
+    flip32!(m.ch[0].up.samples[0], 0);
+    flip32!(m.ch[0].inner_up.samples[0], 0);
+    flip32!(m.ch[0].top_up.samples[0], 0);
+    flip32!(m.ch[0].top_down.even.samples[0], 0);
+    flip32!(m.ch[0].top_down.odd.samples[0], 0);
+    flip32!(m.ch[0].inner_down.even.samples[0], 0);
+    flip32!(m.ch[0].inner_down.odd.samples[0], 0);
+    flip32!(m.ch[0].down.even.samples[0], 0);
+    flip32!(m.ch[0].down.odd.samples[0], 0);
+    flip32!(m.ch[0].intervals.samples[0], 0);
+    flip32!(m.ch[0].audio.samples[0], 0);
+    flip32!(m.ch[0].last_quarter, 0);
+    m.active = false;
+    assert!(!m.settled_inner());
+    m.active = true;
+    assert!(m.settled_inner());
+}

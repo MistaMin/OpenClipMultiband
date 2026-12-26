@@ -50,8 +50,12 @@ impl Slope {
 }
 
 /// Two lanes, left and right: each lane runs the scalar code's operations in the same order.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 struct F2([f64; 2]);
+
+impl PartialEq for F2 {
+    fn eq(&self, o: &Self) -> bool { self.0[0].to_bits() == o.0[0].to_bits() && self.0[1].to_bits() == o.0[1].to_bits() }
+}
 
 macro_rules! lanes {
     ($($t:ident $f:ident $op:tt),*) => {$(
@@ -80,7 +84,7 @@ fn splat(v: f64) -> F2 {
 }
 
 /// 1-pole trapezoidal low-pass (used for LR2).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct OnePole {
     s: F2,
 }
@@ -96,7 +100,7 @@ impl OnePole {
 }
 
 /// 2-pole trapezoidal SVF (Cytomic / Simper), used for LR4 and LR8.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct Svf2 {
     ic1: F2,
     ic2: F2,
@@ -158,7 +162,7 @@ impl Coefs {
 
 /// One two-way Linkwitz-Riley split. The low and high chains' first sections get the same input from the same
 /// state (both start at zero and see the same samples), so one section serves both.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct SplitCell {
     /// 12 dB: the first 1-pole section, shared by the low and high chains.
     p0: OnePole,
@@ -199,7 +203,7 @@ impl SplitCell {
 }
 
 /// One matched all-pass cell matching a [`SplitCell`] at the same `g` and `slope`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct ApCell {
     p1: OnePole,
     s2: [Svf2; 2],
@@ -352,6 +356,118 @@ impl Crossover {
             Slope::Db12 => self.run_block::<0>(in_l, in_r, out_l, out_r, ref_l, ref_r),
             Slope::Db24 => self.run_block::<1>(in_l, in_r, out_l, out_r, ref_l, ref_r),
             Slope::Db48 => self.run_block::<2>(in_l, in_r, out_l, out_r, ref_l, ref_r),
+        }
+    }
+
+    fn tiny(v: f64) -> bool { v.abs() <= 1e-290 }
+    fn tiny_f2(v: F2) -> bool { v.0.iter().all(|x| Self::tiny(*x)) }
+
+    /// Every active state is zero or tiny enough to have reached its flush-to-zero cycle.
+    fn cells_tiny(&self, n: usize) -> bool {
+        for k in 0..n {
+            let c = &self.splits[k];
+            if !Self::tiny_f2(c.p0.s)
+                || c.p.iter().any(|p| !Self::tiny_f2(p.s))
+                || !Self::tiny_f2(c.s0.ic1) || !Self::tiny_f2(c.s0.ic2)
+                || c.lo.iter().chain(&c.hi).any(|s| !Self::tiny_f2(s.ic1) || !Self::tiny_f2(s.ic2))
+            {
+                return false;
+            }
+        }
+        let ap_tiny = |a: &ApCell| Self::tiny_f2(a.p1.s) && a.s2.iter().all(|s| Self::tiny_f2(s.ic1) && Self::tiny_f2(s.ic2));
+        for b in 0..n {
+            if !ap_tiny(&self.ref_ap[b]) { return false; }
+            for k in (b + 1)..n {
+                if !ap_tiny(&self.ap[b][k]) { return false; }
+            }
+        }
+        true
+    }
+
+    fn step_zero<const S: u8>(&mut self, co: &[Coefs; MAX_SPLITS], n: usize) -> ([F2; MAX_BANDS], F2) {
+        let x = F2([0.0, 0.0]);
+        let mut bands = [F2::default(); MAX_BANDS];
+        let (mut rem, mut r) = (x, x);
+        for k in 0..n {
+            let c = &co[k];
+            let (lo, hi, ap) = self.splits[k].run::<S>(rem, c);
+            bands[k] = lo;
+            for (b, v) in bands[..k].iter_mut().enumerate() {
+                *v = self.ap[b][k].run::<S>(*v, c);
+            }
+            r = if k == 0 { self.ref_ap[0].second::<S>(ap, c) } else { self.ref_ap[k].run::<S>(r, c) };
+            rem = hi;
+        }
+        bands[n] = rem;
+        (bands, r)
+    }
+
+    /// Period of the zero-input state cycle if every band and reference output stays a zero of
+    /// one sign over the whole cycle; `None` while moving, non-zero or changing zero sign.
+    pub fn silent_cycle(&self) -> Option<usize> {
+        let n = self.bands.saturating_sub(1).min(MAX_SPLITS);
+        if n == 0 { return Some(1); }
+        for k in 0..n {
+            let g = self.g[k] + (self.g_target[k] - self.g[k]) * self.smooth;
+            if g.to_bits() != self.g[k].to_bits() { return None; }
+        }
+        if !self.cells_tiny(n) { return None; }
+        let slope = self.slope;
+        let mut co = [Coefs::default(); MAX_SPLITS];
+        for (c, &g) in co.iter_mut().zip(&self.g).take(n) {
+            *c = Coefs::new(g, slope);
+        }
+        let (start_splits, start_ap, start_ref) = (self.splits, self.ap, self.ref_ap);
+        let mut trial = Crossover {
+            sr: self.sr,
+            bands: self.bands,
+            slope,
+            g: self.g,
+            g_target: self.g_target,
+            raw_freqs: self.raw_freqs,
+            smooth: self.smooth,
+            splits: start_splits,
+            ap: start_ap,
+            ref_ap: start_ref,
+        };
+        let mut zero_bits = [None::<u32>; 2 * MAX_BANDS + 2];
+        for p in 1..=24 {
+            let (bands, r) = match slope {
+                Slope::Db12 => trial.step_zero::<0>(&co, n),
+                Slope::Db24 => trial.step_zero::<1>(&co, n),
+                Slope::Db48 => trial.step_zero::<2>(&co, n),
+            };
+            for (o, v) in bands[..=n].iter().flat_map(|b| b.0).chain(r.0).enumerate() {
+                let bits = (v as f32).to_bits();
+                if bits != 0 && bits != 0x8000_0000 { return None; }
+                match zero_bits[o] {
+                    None => zero_bits[o] = Some(bits),
+                    Some(z) if z != bits => return None,
+                    _ => {}
+                }
+            }
+            if trial.splits == start_splits && trial.ap == start_ap && trial.ref_ap == start_ref {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// Advances the settled zero-input cycle by `steps` samples with the ordinary update.
+    pub fn advance_zero(&mut self, steps: usize) {
+        let n = self.bands.saturating_sub(1).min(MAX_SPLITS);
+        if n == 0 || steps == 0 { return; }
+        let slope = self.slope;
+        let mut co = [Coefs::default(); MAX_SPLITS];
+        for (c, &g) in co.iter_mut().zip(&self.g).take(n) {
+            *c = Coefs::new(g, slope);
+        }
+        for _ in 0..steps {
+            match slope {
+                Slope::Db12 => { self.step_zero::<0>(&co, n); }
+                Slope::Db24 => { self.step_zero::<1>(&co, n); }
+                Slope::Db48 => { self.step_zero::<2>(&co, n); }
+            }
         }
     }
 
@@ -743,4 +859,28 @@ mod plain_match {
             }
         }
     }
+    #[test]
+    fn silent_cycle_rejects_a_changed_state_bit() {
+        let mut x = Crossover::default();
+        x.prepare(48_000.0);
+        assert!(x.silent_cycle().is_some());
+        let flip = |v: &mut f64| *v = f64::from_bits(v.to_bits() ^ (1u64 << 60));
+        for which in 0..4 {
+            match which {
+                0 => flip(&mut x.splits[0].p0.s.0[0]),
+                1 => flip(&mut x.splits[0].s0.ic1.0[0]),
+                2 => flip(&mut x.ap[0][1].s2[0].ic1.0[0]),
+                _ => flip(&mut x.ref_ap[0].s2[0].ic1.0[0]),
+            }
+            assert!(x.silent_cycle().is_none(), "crossover field {which}");
+            match which {
+                0 => flip(&mut x.splits[0].p0.s.0[0]),
+                1 => flip(&mut x.splits[0].s0.ic1.0[0]),
+                2 => flip(&mut x.ap[0][1].s2[0].ic1.0[0]),
+                _ => flip(&mut x.ref_ap[0].s2[0].ic1.0[0]),
+            }
+            assert!(x.silent_cycle().is_some(), "crossover field {which} restore");
+        }
+    }
+
 }

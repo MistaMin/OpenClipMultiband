@@ -109,11 +109,66 @@ impl AutoGain {
             let x = [raw_l[i], raw_r[i], out_l[i], out_r[i]].map(|v| if v.is_finite() { f64::from(v) } else { 0.0 }); // ST-2: NaN would freeze the gain
             let y = bq4(&self.power.c[0], &mut self.power.z[0], x);
             let y = bq4(&self.power.c[1], &mut self.power.z[1], y);
-            let rs = 0.0 + y[0] * y[0] + y[1] * y[1];
-            let os = 0.0 + y[2] * y[2] + y[3] * y[3];
+            let rs = y[0] * y[0] + y[1] * y[1];
+            let os = y[2] * y[2] + y[3] * y[3];
             self.power.avg[0] += (rs - self.power.avg[0]) * coef;
             self.power.avg[1] += (os - self.power.avg[1]) * coef;
         }
+    }
+
+    /// Advances the loudness filters by `n % period` and the averages by `n` zero samples once
+    /// the filters are in their zero-input cycle; false while any state is still moving or large.
+    /// If the tiny filters never repeat a state, their power is already exactly zero and their
+    /// values round away under the first non-zero f32 input, so they can be cleared instead.
+    pub fn feed_fixed(&mut self, n: usize) -> bool {
+        let same = |a: &[[[f64; 4]; 2]; 2], b: &[[[f64; 4]; 2]; 2]| {
+            (0..2).all(|s| (0..2).all(|k| (0..4).all(|l| a[s][k][l].to_bits() == b[s][k][l].to_bits())))
+        };
+        let start = self.power.z;
+        if !start.iter().flatten().flatten().all(|v| v.abs() <= 1e-290) {
+            return false;
+        }
+        let x = [0.0f64; 4];
+        let mut z = start;
+        let (mut rs, mut os) = ([0.0f64; 24], [0.0f64; 24]);
+        let mut period = 0usize;
+        for p in 0..24 {
+            let y = bq4(&self.power.c[0], &mut z[0], x);
+            let y = bq4(&self.power.c[1], &mut z[1], y);
+            rs[p] = y[0] * y[0] + y[1] * y[1];
+            os[p] = y[2] * y[2] + y[3] * y[3];
+            if same(&z, &start) {
+                period = p + 1;
+                break;
+            }
+        }
+        let coef = self.avg_coef;
+        let [mut r, mut o] = self.power.avg;
+        if period == 0 {
+            if rs.iter().any(|v| v.to_bits() != 0) || os.iter().any(|v| v.to_bits() != 0) {
+                return false;
+            }
+            for _ in 0..n {
+                r += (0.0 - r) * coef;
+                o += (0.0 - o) * coef;
+            }
+            self.power.avg = [r, o];
+            self.power.z = Default::default();
+            return true;
+        }
+        for i in 0..n {
+            let k = i % period;
+            r += (rs[k] - r) * coef;
+            o += (os[k] - o) * coef;
+        }
+        self.power.avg = [r, o];
+        let mut z = start;
+        for _ in 0..(n % period) {
+            let y = bq4(&self.power.c[0], &mut z[0], x);
+            let _ = bq4(&self.power.c[1], &mut z[1], y);
+        }
+        self.power.z = z;
+        true
     }
 
     /// Applies the matching gain, in place.
@@ -302,4 +357,45 @@ mod tests {
         ag.apply(&mut l, &mut r);
         assert_eq!(l, x);
     }
+    #[test]
+    fn fixed_feed_matches_full_feed_after_sound() {
+        for ftz in [false, true] {
+            let _guard = if ftz && DenormalGuard::SUPPORTED { Some(DenormalGuard::new()) } else { None };
+            let (mut fast, mut full) = (AutoGain::new(48_000.0, true), AutoGain::new(48_000.0, true));
+            let loud: Vec<f32> = (0..96_000).map(|i| 1.2 * ((i as f32 * 0.013).sin() + 0.5 * (i as f32 * 0.17).sin())).collect();
+            for c in loud.chunks(512) {
+                fast.feed(c, c, c, c);
+                full.feed(c, c, c, c);
+            }
+            let z = vec![0.0f32; 512];
+            let mut used = None;
+            for k in 0..(5 * 48_000 / 512) {
+                if fast.feed_fixed(512) {
+                    if used.is_none() { used = Some(k); }
+                } else {
+                    fast.feed(&z, &z, &z, &z);
+                }
+                full.feed(&z, &z, &z, &z);
+                assert_eq!(fast.power.avg.map(f64::to_bits), full.power.avg.map(f64::to_bits), "avg guard {ftz} block {k}");
+            }
+            assert!(used.is_some(), "guard {ftz}: fixed feed never started");
+            // A normal non-zero f32 input washes out the tiny filter state.
+            let mut seq: Vec<Vec<f32>> = vec![vec![-0.0f32; 64], vec![f32::MIN_POSITIVE; 64], vec![1e-20f32; 64], vec![0.5f32; 64]];
+            seq[2].iter_mut().enumerate().for_each(|(i, v)| *v *= if i % 2 == 0 { 1.0 } else { -1.0 });
+            for (j, x) in seq.iter().enumerate() {
+                fast.feed(x, x, x, x);
+                full.feed(x, x, x, x);
+                assert_eq!(fast.power.avg.map(f64::to_bits), full.power.avg.map(f64::to_bits), "avg seq {j} guard {ftz}");
+                if j > 0 {
+                    for (za, zb) in fast.power.z.iter().zip(&full.power.z) {
+                        for (a, b) in za.iter().zip(zb) {
+                            assert!(a.iter().zip(b).all(|(u, v)| u.to_bits() == v.to_bits()), "z seq {j} guard {ftz}");
+                        }
+                    }
+                }
+            }
+            println!("auto gain guard {ftz}: fixed feed started after {:.3} s zeros", used.unwrap() as f64 * 512.0 / 48_000.0);
+        }
+    }
+
 }

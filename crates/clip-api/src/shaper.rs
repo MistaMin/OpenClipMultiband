@@ -55,6 +55,7 @@ pub trait Shaper: Send {
     fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
         y
     }
+    fn settled(&self) -> bool { false }
 }
 
 impl Shaper for Box<dyn Shaper> {
@@ -91,6 +92,7 @@ impl Shaper for Box<dyn Shaper> {
     fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
         (**self).post(y)
     }
+    fn settled(&self) -> bool { (**self).settled() }
 }
 
 /// Points of a drawn curve: output (0..=1 of the ceiling) at inputs `2 k / CURVE_POINTS` of the
@@ -163,6 +165,20 @@ impl Glide {
             self.cur = self.target;
             self.fresh = false;
         }
+    }
+    pub fn settled(&self) -> bool {
+        let mut cur = self.cur;
+        let mut moved = false;
+        for ((c, t), a) in cur.iter_mut().zip(self.target).zip(self.a) {
+            if *c != t {
+                *c += a * (t - *c);
+                if (t - *c).abs() < 1e-9 {
+                    *c = t;
+                }
+                moved = true;
+            }
+        }
+        (0..3).all(|i| cur[i].to_bits() == self.cur[i].to_bits()) && moved == self.moved
     }
     /// Advances one sample; true while anything moved.
     pub fn tick(&mut self) -> bool {
@@ -598,6 +614,74 @@ impl<S: Shaper> Shaped<S> {
     }
 }
 
+fn uniform32(x: &[f32]) -> bool {
+    x.first().is_none_or(|f| x.iter().all(|v| v.to_bits() == f.to_bits()))
+}
+
+fn periodic32(x: &[f32], period: usize) -> bool {
+    x.iter().enumerate().all(|(i, v)| v.to_bits() == x[i % period].to_bits())
+}
+fn periodic64(x: &[f64], period: usize) -> bool {
+    x.iter().enumerate().all(|(i, v)| v.to_bits() == x[i % period].to_bits())
+}
+
+impl<S: Shaper> Shaped<S> {
+    fn curve_at(&self, v: f64) -> Pt {
+        match &self.drawn {
+            Some(d) => {
+                let c = self.s.ceiling();
+                let p = d.at(v / c);
+                Pt { f: c * p.f, big_f: c * c * p.big_f, df: p.df }
+            }
+            None => self.s.curve(v),
+        }
+    }
+
+    pub fn settled_inner(&self) -> bool {
+        if self.stale != self.twin || !self.s.settled() { return false; }
+        let zero = |b: u64| b == 0 || b == 0x8000_0000_0000_0000;
+        let zero_pt = |p: Pt| p.f.to_bits() == 0 && p.big_f.to_bits() == 0 && p.df.to_bits() == 0;
+        self.ach.iter().all(|ch| {
+            let x1 = ch.x1.to_bits();
+            if !zero(x1) || !zero(ch.x2.to_bits()) || !zero(ch.ap_x1.to_bits()) || ch.ap_y1.to_bits() != 0 || ch.s.iter().any(|v| v.to_bits() != 0) {
+                return false;
+            }
+            if self.twin {
+                return ch.seg1.to_bits() == 0 && zero_pt(ch.p1);
+            }
+            let p0 = self.curve_at(f64::from_bits(x1));
+            if (ch.p1.f.to_bits(), ch.p1.big_f.to_bits(), ch.p1.df.to_bits()) != (p0.f.to_bits(), p0.big_f.to_bits(), p0.df.to_bits()) { return false; }
+            if self.aa == Aa::HannB1 { ch.seg1.to_bits() == p0.f.to_bits() } else { ch.seg1.to_bits() == 0 }
+        })
+    }
+
+    pub fn rings_settled_inner(&self) -> bool {
+        if !self.twin && self.aa == Aa::HannB1 && self.win.len > 0
+            && (self.win.buf[..self.win.len].iter().any(|st| st.iter().flatten().any(|v| v.to_bits() != 0))
+                || self.win.sum.iter().flatten().any(|v| v.to_bits() != 0))
+        { return false; }
+        // The whole state repeats after one base sample: stage s holds 1 << s top-rate samples.
+        // Only the history before the input scratch is state; the scratch tail is overwritten before it is read.
+        if !self.up.iter().all(|up| up.iter().take(self.stages).enumerate().all(|(s, u)| {
+            let t = u.g.len() - 1;
+            periodic32(&u.x[..t], 1 << s)
+        })) { return false; }
+        if !self.down.iter().all(|dn| dn.iter().take(self.stages).all(|d| {
+            let t = d.g.len() - 1;
+            uniform32(&d.even[..t]) && uniform32(&d.odd[..t])
+        })) { return false; }
+        self.pad_len == 0 || self.pad.iter().all(|row| periodic64(row, 1 << self.stages))
+    }
+
+    pub fn advance_zero_inner(&mut self, frames: usize) {
+        // pad_pos is a plain delay of zeros: its position is invisible, so it stays.
+        let top = 1usize << self.stages;
+        if !self.twin && self.aa == Aa::HannB1 && self.win.len > 0 {
+            self.win.pos = (self.win.pos + frames.wrapping_mul(top)) % self.win.len;
+        }
+    }
+}
+
 impl<S: Shaper> ClipEngine for Shaped<S> {
     fn name(&self) -> &'static str {
         self.s.name()
@@ -645,6 +729,9 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
         self.stale = true;
         self.drawn = points.map(Drawn::new);
     }
+    fn settled(&self) -> bool { self.settled_inner() }
+    fn rings_settled(&self) -> bool { self.rings_settled_inner() }
+    fn advance_zero(&mut self, frames: usize) { self.advance_zero_inner(frames) }
 
     fn latency(&self) -> usize {
         self.lat
@@ -712,6 +799,9 @@ mod tests {
             } else {
                 Pt { f: c.copysign(x), big_f: c * x.abs() - 0.5 * c * c, df: 0.0 }
             }
+        }
+        fn settled(&self) -> bool {
+            true
         }
     }
 
@@ -977,4 +1067,51 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn settled_and_rings_reject_every_changed_state_bit() {
+        let mut e = Shaped::new(Hard { c: 1.0 });
+        e.prepare(48_000.0, 512);
+        e.set_quality(0, 2);
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        e.process(&mut l, &mut r);
+        assert!(e.settled_inner() && e.rings_settled_inner());
+        macro_rules! flip64 {
+            ($f:expr) => {{
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        macro_rules! flip32 {
+            ($f:expr) => {{
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        flip64!(e.ach[0].x1);
+        flip64!(e.ach[0].x2);
+        flip64!(e.ach[0].p1.f);
+        flip64!(e.ach[0].p1.big_f);
+        flip64!(e.ach[0].p1.df);
+        flip64!(e.ach[0].seg1);
+        flip64!(e.ach[0].ap_x1);
+        flip64!(e.ach[0].ap_y1);
+        flip64!(e.ach[0].s[0]);
+        flip64!(e.win.buf[0][0][0]);
+        flip64!(e.win.sum[0][0]);
+        flip32!(e.up[0][0].x[0]);
+        flip32!(e.down[0][0].even[0]);
+        flip32!(e.down[0][0].odd[0]);
+        if e.pad_len > 0 {
+            flip64!(e.pad[0][0]);
+        }
+        e.stale = !e.stale;
+        assert!(!e.settled_inner());
+        e.stale = !e.stale;
+        assert!(e.settled_inner());
+    }
+
 }

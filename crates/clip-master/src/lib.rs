@@ -31,6 +31,9 @@ impl<const CAP: usize> Window<CAP> {
     fn finish(&mut self, history: usize, n: usize) {
         self.samples.copy_within(n..n + history, 0);
     }
+    fn zero_history(&self, history: usize) -> bool {
+        self.samples[..history].iter().all(|v| v.to_bits() == 0)
+    }
 }
 
 /// Neighbouring outputs computed side by side.
@@ -289,6 +292,9 @@ struct Decimator<const CAP: usize> {
     odd: Window<CAP>,
 }
 impl<const CAP: usize> Decimator<CAP> {
+    fn zero_history(&self, history: usize) -> bool {
+        self.even.zero_history(history) && self.odd.zero_history(history)
+    }
     fn apply<const ME: usize, const MO: usize>(
         &mut self,
         x: &[f32],
@@ -530,6 +536,35 @@ impl Master {
     }
 }
 
+impl Master {
+    pub fn settled_inner(&self) -> bool {
+        if !self.active
+            || (self.current.ceiling.to_bits(), self.current.shape.to_bits(), self.current.character.to_bits())
+                != (self.target.ceiling.to_bits(), self.target.shape.to_bits(), self.target.character.to_bits())
+        { return false; }
+        let release = 1.0 / (self.rate * (0.008 + 0.072 * self.current.character));
+        let required = (0.996 * self.current.ceiling / 0.0f32.max(1e-12)).min(1.0) as f64;
+        let env = required.min(self.envelope + release as f64 * (1.0 - self.envelope));
+        if env.to_bits() != self.envelope.to_bits() { return false; }
+        !self.gain_history.iter().any(|v| v.to_bits() != self.envelope.to_bits())
+    }
+
+    pub fn rings_settled_inner(&self) -> bool {
+        self.ch.iter().all(|ch| {
+            ch.up.zero_history(2 * OUTER.len())
+                && ch.inner_up.zero_history(2 * INNER.len())
+                && ch.top_up.zero_history(2 * TOP.len())
+                && ch.top_down.zero_history(2 * TOP.len())
+                && ch.inner_down.zero_history(2 * INNER.len())
+                && ch.down.zero_history(2 * OUTER.len())
+                && ch.intervals.zero_history(9)
+                && ch.audio.zero_history(31)
+                && ch.last_quarter.to_bits() == 0
+        })
+    }
+
+}
+
 impl ClipEngine for Master {
     fn name(&self) -> &'static str {
         "Master 8x"
@@ -578,6 +613,8 @@ impl ClipEngine for Master {
     fn latency(&self) -> usize {
         36 + 5 + 2 + 1 + FORECAST_DELAY
     }
+    fn settled(&self) -> bool { self.settled_inner() }
+    fn rings_settled(&self) -> bool { self.rings_settled_inner() }
     fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
@@ -655,7 +692,6 @@ impl Master {
         }
     }
 }
-
 
 #[cfg(test)]
 mod lanes_test {
