@@ -109,8 +109,8 @@ impl AutoGain {
             let x = [raw_l[i], raw_r[i], out_l[i], out_r[i]].map(|v| if v.is_finite() { f64::from(v) } else { 0.0 });
             let y = bq4(&self.power.c[0], &mut self.power.z[0], x);
             let y = bq4(&self.power.c[1], &mut self.power.z[1], y);
-            let rs = 0.0 + y[0] * y[0] + y[1] * y[1];
-            let os = 0.0 + y[2] * y[2] + y[3] * y[3];
+            let rs = y[0] * y[0] + y[1] * y[1];
+            let os = y[2] * y[2] + y[3] * y[3];
             self.power.avg[0] += (rs - self.power.avg[0]) * coef;
             self.power.avg[1] += (os - self.power.avg[1]) * coef;
         }
@@ -135,8 +135,8 @@ impl AutoGain {
         for p in 0..24 {
             let y = bq4(&self.power.c[0], &mut z[0], x);
             let y = bq4(&self.power.c[1], &mut z[1], y);
-            rs[p] = 0.0 + y[0] * y[0] + y[1] * y[1];
-            os[p] = 0.0 + y[2] * y[2] + y[3] * y[3];
+            rs[p] = y[0] * y[0] + y[1] * y[1];
+            os[p] = y[2] * y[2] + y[3] * y[3];
             if same(&z, &start) {
                 period = p + 1;
                 break;

@@ -56,8 +56,6 @@ pub trait Shaper: Send {
         y
     }
     fn settled(&self) -> bool { false }
-    #[doc(hidden)]
-    fn perturb_settled(&mut self, _which: usize) -> bool { false }
 }
 
 impl Shaper for Box<dyn Shaper> {
@@ -95,7 +93,6 @@ impl Shaper for Box<dyn Shaper> {
         (**self).post(y)
     }
     fn settled(&self) -> bool { (**self).settled() }
-    fn perturb_settled(&mut self, which: usize) -> bool { (**self).perturb_settled(which) }
 }
 
 /// Points of a drawn curve: output (0..=1 of the ceiling) at inputs `2 k / CURVE_POINTS` of the
@@ -676,32 +673,6 @@ impl<S: Shaper> Shaped<S> {
         self.pad_len == 0 || self.pad.iter().all(|row| periodic64(row, 1 << self.stages))
     }
 
-    pub fn perturb_settled_inner(&mut self, which: usize) -> bool {
-        let toggle = |v: &mut f64, bit: u32| { *v = f64::from_bits(v.to_bits() ^ (1u64 << bit)); };
-        match which {
-            0 => toggle(&mut self.ach[0].x1, 60),
-            1 => toggle(&mut self.ach[0].x2, 60),
-            2 => toggle(&mut self.ach[0].p1.f, 60),
-            3 => toggle(&mut self.ach[0].p1.big_f, 60),
-            4 => toggle(&mut self.ach[0].p1.df, 60),
-            5 => toggle(&mut self.ach[0].seg1, 60),
-            6 => toggle(&mut self.ach[0].ap_x1, 60),
-            7 => toggle(&mut self.ach[0].ap_y1, 60),
-            8 => toggle(&mut self.ach[0].s[0], 60),
-            9 => { if self.win.len == 0 { return false; } self.win.buf[0][0][0] = f64::from_bits(self.win.buf[0][0][0].to_bits() ^ 1); }
-            10 => { if self.win.len == 0 { return false; } self.win.sum[0][0] = f64::from_bits(self.win.sum[0][0].to_bits() ^ 1); }
-            11 => self.up[0][0].x[0] = f32::from_bits(self.up[0][0].x[0].to_bits() ^ 1),
-            12 => self.down[0][0].even[0] = f32::from_bits(self.down[0][0].even[0].to_bits() ^ 1),
-            13 => self.down[0][0].odd[0] = f32::from_bits(self.down[0][0].odd[0].to_bits() ^ 1),
-            14 => { if self.pad_len == 0 { return false; } toggle(&mut self.pad[0][0], 1); }
-            15 => { if self.stages < 2 { return false; } self.up[0][1].x[0] = f32::from_bits(self.up[0][1].x[0].to_bits() ^ 1); }
-            16 => { if self.stages < 2 { return false; } self.down[0][1].even[0] = f32::from_bits(self.down[0][1].even[0].to_bits() ^ 1); }
-            17 => { self.stale = !self.stale; }
-            n => return self.s.perturb_settled(n - 18),
-        }
-        true
-    }
-
     pub fn advance_zero_inner(&mut self, frames: usize) {
         // pad_pos is a plain delay of zeros: its position is invisible, so it stays.
         let top = 1usize << self.stages;
@@ -761,7 +732,6 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn settled(&self) -> bool { self.settled_inner() }
     fn rings_settled(&self) -> bool { self.rings_settled_inner() }
     fn advance_zero(&mut self, frames: usize) { self.advance_zero_inner(frames) }
-    fn perturb_settled(&mut self, which: usize) -> bool { self.perturb_settled_inner(which) }
 
     fn latency(&self) -> usize {
         self.lat
@@ -829,6 +799,9 @@ mod tests {
             } else {
                 Pt { f: c.copysign(x), big_f: c * x.abs() - 0.5 * c * c, df: 0.0 }
             }
+        }
+        fn settled(&self) -> bool {
+            true
         }
     }
 
@@ -1094,4 +1067,51 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn settled_and_rings_reject_every_changed_state_bit() {
+        let mut e = Shaped::new(Hard { c: 1.0 });
+        e.prepare(48_000.0, 512);
+        e.set_quality(0, 2);
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        e.process(&mut l, &mut r);
+        assert!(e.settled_inner() && e.rings_settled_inner());
+        macro_rules! flip64 {
+            ($f:expr) => {{
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        macro_rules! flip32 {
+            ($f:expr) => {{
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        flip64!(e.ach[0].x1);
+        flip64!(e.ach[0].x2);
+        flip64!(e.ach[0].p1.f);
+        flip64!(e.ach[0].p1.big_f);
+        flip64!(e.ach[0].p1.df);
+        flip64!(e.ach[0].seg1);
+        flip64!(e.ach[0].ap_x1);
+        flip64!(e.ach[0].ap_y1);
+        flip64!(e.ach[0].s[0]);
+        flip64!(e.win.buf[0][0][0]);
+        flip64!(e.win.sum[0][0]);
+        flip32!(e.up[0][0].x[0]);
+        flip32!(e.down[0][0].even[0]);
+        flip32!(e.down[0][0].odd[0]);
+        if e.pad_len > 0 {
+            flip64!(e.pad[0][0]);
+        }
+        e.stale = !e.stale;
+        assert!(!e.settled_inner());
+        e.stale = !e.stale;
+        assert!(e.settled_inner());
+    }
+
 }

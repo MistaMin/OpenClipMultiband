@@ -134,13 +134,6 @@ impl Delay {
         self.buf.first().is_none_or(|f| self.buf.iter().all(|v| v.to_bits() == f.to_bits()))
     }
 
-    #[doc(hidden)]
-    pub fn perturb_settled(&mut self) -> bool {
-        let Some(v) = self.buf.first_mut() else { return false };
-        *v = f32::from_bits(v.to_bits() ^ 1);
-        true
-    }
-
     /// Block version of `push`: processes a block of samples.
     pub fn run(&mut self, x: &mut [f32], d: usize) {
         let n = self.buf.len();
@@ -247,6 +240,15 @@ mod delay_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uniform_rejects_one_changed_bit() {
+        let mut d = Delay::default();
+        d.alloc(64);
+        assert!(d.uniform());
+        d.buf[0] = f32::from_bits(1);
+        assert!(!d.uniform());
     }
 
     #[test]
@@ -481,20 +483,6 @@ impl Clipper {
         self.engines[e].advance_zero(frames);
     }
 
-    #[doc(hidden)]
-    pub fn perturb_settled(&mut self, which: usize) -> bool {
-        match which {
-            0 => self.pads[self.active][0].perturb_settled(),
-            1 => { self.view[0] = f32::from_bits(self.view[0].to_bits() ^ 1); true }
-            2 => { self.meters.reduction_db = f32::from_bits(self.meters.reduction_db.to_bits() ^ 1); true }
-            3 => { self.drive = f32::from_bits(self.drive.to_bits() ^ (1u32 << 20)); true }
-            4 => { self.drive_target = f32::from_bits(self.drive_target.to_bits() ^ (1u32 << 20)); true }
-            5 => { self.set_to[0] = f32::from_bits(self.set_to[0].to_bits() ^ (1u32 << 20)); true }
-            6 => { self.dip = f32::from_bits(self.dip.to_bits() ^ (1u32 << 20)); true }
-            7 => { self.prev = if self.prev.is_some() { None } else { Some(self.active) }; true }
-            n => self.engines[self.active].perturb_settled(n - 8),
-        }
-    }
 }
 
 impl Module for Clipper {
@@ -854,4 +842,34 @@ mod tests {
             assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 2.0));
         }
     }
+    #[test]
+    fn settled_and_rings_reject_every_changed_state_bit() {
+        let mut c = with_engine("Honey");
+        c.prepare(48_000.0, 512);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        c.process(&mut l, &mut r);
+        assert!(c.settled() && c.rings_settled());
+        macro_rules! flip {
+            ($f:expr, $bit:expr) => {{
+                $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+                assert!(!(c.settled() && c.rings_settled()), "{}", stringify!($f));
+                $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+                assert!(c.settled() && c.rings_settled());
+            }};
+        }
+        if c.pad_to() > c.lat[c.active] {
+            flip!(c.pads[c.active][0].buf[0], 0);
+        }
+        flip!(c.view[0], 0);
+        flip!(c.meters.reduction_db, 0);
+        flip!(c.drive, 20);
+        flip!(c.drive_target, 20);
+        flip!(c.set_to[0], 20);
+        flip!(c.dip, 20);
+        c.prev = Some(c.active);
+        assert!(!c.settled());
+        c.prev = None;
+        assert!(c.settled());
+    }
+
 }

@@ -230,14 +230,6 @@ impl ApCell {
     }
 }
 
-enum ZeroCycle {
-    Period(usize),
-    Sign { period: usize, output: usize, from: u32, to: u32 },
-    NotTiny,
-    Moving,
-    NoPeriod,
-}
-
 /// Stereo 1-to-6-band all-pass-matched Linkwitz-Riley crossover.
 pub struct Crossover {
     sr: f64,
@@ -367,19 +359,6 @@ impl Crossover {
         }
     }
 
-    #[doc(hidden)]
-    pub fn perturb_settled(&mut self, which: usize) -> bool {
-        let flip = |v: &mut f64| { *v = f64::from_bits(v.to_bits() ^ (1u64 << 60)); };
-        match which {
-            0 => flip(&mut self.splits[0].p0.s.0[0]),
-            1 => flip(&mut self.splits[0].s0.ic1.0[0]),
-            2 => flip(&mut self.ap[0][1].s2[0].ic1.0[0]),
-            3 => flip(&mut self.ref_ap[0].s2[0].ic1.0[0]),
-            _ => return false,
-        }
-        true
-    }
-
     fn tiny(v: f64) -> bool { v.abs() <= 1e-290 }
     fn tiny_f2(v: F2) -> bool { v.0.iter().all(|x| Self::tiny(*x)) }
 
@@ -423,14 +402,16 @@ impl Crossover {
         (bands, r)
     }
 
-    fn zero_cycle(&self) -> ZeroCycle {
+    /// Period of the zero-input state cycle if every band and reference output stays a zero of
+    /// one sign over the whole cycle; `None` while moving, non-zero or changing zero sign.
+    pub fn silent_cycle(&self) -> Option<usize> {
         let n = self.bands.saturating_sub(1).min(MAX_SPLITS);
-        if n == 0 { return ZeroCycle::Period(1); }
+        if n == 0 { return Some(1); }
         for k in 0..n {
             let g = self.g[k] + (self.g_target[k] - self.g[k]) * self.smooth;
-            if g.to_bits() != self.g[k].to_bits() { return ZeroCycle::Moving; }
+            if g.to_bits() != self.g[k].to_bits() { return None; }
         }
-        if !self.cells_tiny(n) { return ZeroCycle::NotTiny; }
+        if !self.cells_tiny(n) { return None; }
         let slope = self.slope;
         let mut co = [Coefs::default(); MAX_SPLITS];
         for (c, &g) in co.iter_mut().zip(&self.g).take(n) {
@@ -458,40 +439,18 @@ impl Crossover {
             };
             for (o, v) in bands[..=n].iter().flat_map(|b| b.0).chain(r.0).enumerate() {
                 let bits = (v as f32).to_bits();
-                if bits != 0 && bits != 0x8000_0000 { return ZeroCycle::Sign { period: p, output: o, from: bits, to: bits }; }
+                if bits != 0 && bits != 0x8000_0000 { return None; }
                 match zero_bits[o] {
                     None => zero_bits[o] = Some(bits),
-                    Some(z) if z != bits => return ZeroCycle::Sign { period: p, output: o, from: z, to: bits },
+                    Some(z) if z != bits => return None,
                     _ => {}
                 }
             }
             if trial.splits == start_splits && trial.ap == start_ap && trial.ref_ap == start_ref {
-                return ZeroCycle::Period(p);
+                return Some(p);
             }
         }
-        ZeroCycle::NoPeriod
-    }
-
-    /// Period of the zero-input state cycle if every band and reference output stays a zero of
-    /// one sign over the whole cycle; `None` while moving, non-zero or changing zero sign.
-    pub fn silent_cycle(&self) -> Option<usize> {
-        match self.zero_cycle() {
-            ZeroCycle::Period(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn zero_cycle_note(&self) -> String {
-        match self.zero_cycle() {
-            ZeroCycle::Period(p) => format!("period {p}"),
-            ZeroCycle::Sign { period, output, from, to } => {
-                format!("period {period} output {output} flips 0x{from:08x} -> 0x{to:08x}")
-            }
-            ZeroCycle::NotTiny => "state above 1e-290".into(),
-            ZeroCycle::Moving => "gain moving".into(),
-            ZeroCycle::NoPeriod => "no period within 24 steps".into(),
-        }
+        None
     }
 
     /// Advances the settled zero-input cycle by `steps` samples with the ordinary update.
@@ -900,4 +859,28 @@ mod plain_match {
             }
         }
     }
+    #[test]
+    fn silent_cycle_rejects_a_changed_state_bit() {
+        let mut x = Crossover::default();
+        x.prepare(48_000.0);
+        assert!(x.silent_cycle().is_some());
+        let flip = |v: &mut f64| *v = f64::from_bits(v.to_bits() ^ (1u64 << 60));
+        for which in 0..4 {
+            match which {
+                0 => flip(&mut x.splits[0].p0.s.0[0]),
+                1 => flip(&mut x.splits[0].s0.ic1.0[0]),
+                2 => flip(&mut x.ap[0][1].s2[0].ic1.0[0]),
+                _ => flip(&mut x.ref_ap[0].s2[0].ic1.0[0]),
+            }
+            assert!(x.silent_cycle().is_none(), "crossover field {which}");
+            match which {
+                0 => flip(&mut x.splits[0].p0.s.0[0]),
+                1 => flip(&mut x.splits[0].s0.ic1.0[0]),
+                2 => flip(&mut x.ap[0][1].s2[0].ic1.0[0]),
+                _ => flip(&mut x.ref_ap[0].s2[0].ic1.0[0]),
+            }
+            assert!(x.silent_cycle().is_some(), "crossover field {which} restore");
+        }
+    }
+
 }

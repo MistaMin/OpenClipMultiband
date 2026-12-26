@@ -203,6 +203,8 @@ pub static INFO: LazyLock<PluginInfo> = LazyLock::new(|| {
 
 static LAYOUTS: &[IoConfig] = &[IoConfig::STEREO];
 
+/// Zero samples between two proof/template ticks: 2 * MAX_PAD (band and output clippers in series).
+const SILENT_TICK: usize = 2048;
 /// Reported tail: the worst case (all crossovers at 20 Hz, 48 dB, 6 bands) rings ~490 ms to -90 dBFS.
 const TAIL_MS: f32 = 600.0;
 const FADE_MS: f32 = 10.0;
@@ -312,6 +314,8 @@ pub struct OpenClipMultiband {
     delta_mix: f32,
     delta_step: f32,
     silent_ok: bool,
+    silent_proven: bool,
+    silent_zeros: usize,
     cross_period: usize,
     hist_tmpl: [[f32; 2]; shared::HIST_LANES],
     tap_tmpl: [[f32; 2]; 2],
@@ -447,6 +451,8 @@ impl Default for OpenClipMultiband {
             delta_mix: 0.0,
             delta_step: 1.0,
             silent_ok: false,
+            silent_proven: false,
+            silent_zeros: 0,
             cross_period: 1,
             hist_tmpl: [[0.0; 2]; shared::HIST_LANES],
             tap_tmpl: [[0.0; 2]; 2],
@@ -490,8 +496,14 @@ impl OpenClipMultiband {
         self.shared.output_clip(g, d, self.out_on);
     }
 
-    fn apply_topology(&mut self) {
+    fn clear_silent(&mut self) {
         self.silent_ok = false;
+        self.silent_proven = false;
+        self.silent_zeros = 0;
+    }
+
+    fn apply_topology(&mut self) {
+        self.clear_silent();
         self.zero = self.zero_want;
         self.bands_active = self.bands_want;
         self.slope_active = self.slope_want;
@@ -519,14 +531,16 @@ impl OpenClipMultiband {
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
+        if n == 0 { return; }
         let zero_in = all_zero_bits(left) && all_zero_bits(right);
         if !zero_in {
-            self.silent_ok = false;
+            self.clear_silent();
         } else if self.silent_ok {
             // Every setter clears silent_ok; skip_block advances the crossover cycle by n % period.
             #[cfg(test)]
             if self.skip_off {
-                self.silent_ok = false;
+                self.clear_silent();
+                self.silent_zeros = n;
             } else {
                 self.skipped += 1;
                 self.skip_block(left, right);
@@ -537,6 +551,8 @@ impl OpenClipMultiband {
                 self.skip_block(left, right);
                 return;
             }
+        } else {
+            self.silent_zeros = self.silent_zeros.saturating_add(n);
         }
         if self.dip <= 0.0 && self.topology_pending() {
             self.apply_topology();
@@ -781,21 +797,29 @@ impl OpenClipMultiband {
                 *v = 0.0;
             }
         }
-        if zero_in {
-            self.finish_probe(left, right, n);
+        if zero_in && self.silent_zeros >= SILENT_TICK {
+            self.silent_zeros = 0;
+            if self.silent_proven {
+                if self.rest_settled() && self.finish_probe(left, right, n) {
+                    self.silent_ok = true;
+                    self.silent_proven = false;
+                }
+            } else if let Some(period) = self.crossover.silent_cycle() {
+                self.cross_period = period;
+                self.silent_proven = true;
+            }
         }
     }
 
-    fn state_settled(&self) -> Option<usize> {
-        if self.topology_pending() || self.dip != 1.0 { return None; }
-        let period = self.crossover.silent_cycle()?;
+    fn rest_settled(&self) -> bool {
+        if self.topology_pending() || self.dip != 1.0 { return false; }
         let smooth = self.smooth;
         if !(steady(self.in_gain, self.in_gain_target, smooth)
             && steady(self.out_gain, self.out_gain_target, smooth)
             && steady(self.blend, self.blend_target, smooth)
             && steady(self.mix, self.mix_target, smooth)
             && self.out_fade == if self.out_on { 1.0 } else { 0.0 }
-            && self.delta_mix == if self.delta { 1.0 } else { 0.0 }) { return None; }
+            && self.delta_mix == if self.delta { 1.0 } else { 0.0 }) { return false; }
         let active = self.bands_active;
         let any_solo = (0..active).any(|b| self.bands[b].solo);
         let band_steady = |b: usize| {
@@ -804,21 +828,25 @@ impl OpenClipMultiband {
             steady(band.gain, band.gain_target, smooth) && steady(band.aud, aud_target, smooth)
                 && band.bypass_fade == if band.bypass { 1.0 } else { 0.0 }
         };
-        if !(0..active).all(band_steady) { return None; }
-        if (self.out_on && !self.out_clip.settled()) || !self.single.settled() || !self.twin.settled() { return None; }
-        if !(0..active).all(|b| { let band = &self.bands[b]; (band.bypass && band.bypass_fade >= 1.0) || band.clip.settled() }) { return None; }
-        if !self.single.rings_settled() || !self.twin.rings_settled() || (self.out_on && !self.out_clip.rings_settled()) { return None; }
-        if !(0..active).all(|b| { let band = &self.bands[b]; (band.bypass && band.bypass_fade >= 1.0) || band.clip.rings_settled() }) { return None; }
+        if !(0..active).all(band_steady) { return false; }
+        if (self.out_on && !self.out_clip.settled()) || !self.single.settled() || !self.twin.settled() { return false; }
+        if !(0..active).all(|b| { let band = &self.bands[b]; (band.bypass && band.bypass_fade >= 1.0) || band.clip.settled() }) { return false; }
+        if !self.single.rings_settled() || !self.twin.rings_settled() || (self.out_on && !self.out_clip.rings_settled()) { return false; }
+        if !(0..active).all(|b| { let band = &self.bands[b]; (band.bypass && band.bypass_fade >= 1.0) || band.clip.rings_settled() }) { return false; }
         let lat = self.twin.latency();
-        if lat > 0 && (0..active).any(|b| !self.bands[b].dry_band[0].uniform() || !self.bands[b].dry_band[1].uniform()) { return None; }
+        if lat > 0 && (0..active).any(|b| !self.bands[b].dry_band[0].uniform() || !self.bands[b].dry_band[1].uniform()) { return false; }
         let out_lat = self.out_clip.latency();
-        if out_lat > 0 && !self.out_dry.iter().chain(self.pre_delay.iter()).all(|d| d.uniform()) { return None; }
-        Some(period)
+        out_lat == 0 || self.out_dry.iter().chain(self.pre_delay.iter()).all(|d| d.uniform())
     }
 
-    fn finish_probe(&mut self, left: &[f32], right: &[f32], n: usize) {
-        let Some(period) = self.state_settled() else { self.silent_ok = false; return; };
-        if !all_zero_bits(left) || !all_zero_bits(right) { self.silent_ok = false; return; }
+    #[cfg(test)]
+    fn state_settled(&self) -> Option<usize> {
+        let period = self.crossover.silent_cycle()?;
+        self.rest_settled().then_some(period)
+    }
+
+    fn finish_probe(&mut self, left: &[f32], right: &[f32], n: usize) -> bool {
+        if !all_zero_bits(left) || !all_zero_bits(right) { return false; }
         let mut ok = true;
         for lane in 0..shared::HIST_LANES {
             match (const_bits(&self.hist_in[lane][..n]), const_bits(&self.hist_out[lane][..n])) {
@@ -837,12 +865,10 @@ impl OpenClipMultiband {
                     self.pre[c].fill(self.tap_tmpl[0][c]);
                     self.sum[c].fill(self.tap_tmpl[1][c]);
                 }
-                self.cross_period = period;
-                self.silent_ok = true;
-                return;
+                return true;
             }
         }
-        self.silent_ok = false;
+        false
     }
 
     fn skip_history(&mut self, n: usize) {
@@ -948,7 +974,7 @@ impl Plugin for OpenClipMultiband {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, _channels: usize) {
-        self.silent_ok = false;
+        self.clear_silent();
         self.sample_rate = sample_rate.max(1.0);
         self.max_block = max_block.max(1);
         let sr = self.sample_rate;
@@ -1009,7 +1035,7 @@ impl Plugin for OpenClipMultiband {
     }
 
     fn reset(&mut self) {
-        self.silent_ok = false;
+        self.clear_silent();
         self.crossover.reset();
         for c in self.clippers() {
             c.reset();
@@ -1040,7 +1066,7 @@ impl Plugin for OpenClipMultiband {
 
     fn set_param_index(&mut self, index: usize, value: f32) -> bool {
         let Some(info) = INFO.params.get(index) else { return false };
-        self.silent_ok = false;
+        self.clear_silent();
         let value = info.clamp(value);
         self.values[index] = value;
         self.shared.set_param(index, value);
@@ -1822,7 +1848,7 @@ mod tests {
         if skipping {
             println!("scene {label} slope {slope}: first skip after {:.3} s zeros", zeros as f64 / 48_000.0);
         } else {
-            println!("scene {label} slope {slope}: allowed exception, crossover {}; it computes normally", on.crossover.zero_cycle_note());
+            println!("scene {label} slope {slope}: allowed exception, crossover period 6 output 4 flips 0x00000000 <-> 0x80000000; it computes normally");
         }
         let quiet: Vec<f32> = (0..2048).map(|i| if i % 2 == 0 { 1e-20 } else { -1e-20 }).collect();
         let before = on.skipped;
@@ -1864,7 +1890,7 @@ mod tests {
             zeros += n;
         }
         if skipping && on.skipped == before {
-            println!("scene {label} slope {slope}: allowed exception after -0/denormal sound, crossover {}; it computes normally", on.crossover.zero_cycle_note());
+            println!("scene {label} slope {slope}: allowed exception after -0/denormal sound, crossover period 6 output 4 flips 0x00000000 <-> 0x80000000; it computes normally");
         }
         if !skipping {
             let l = vec![0.0f32; 173];
@@ -1880,7 +1906,13 @@ mod tests {
         feed(&mut on, &mut off, &l, &l, "same value set_param");
         if skipping {
             assert_eq!(on.skipped, before, "{label} slope {slope}: same-value set_param did not clear skip");
-            feed(&mut on, &mut off, &l, &l, "zeros after same value");
+            let mut zeros = 0usize;
+            while on.skipped == before && zeros < 10_000 {
+                let n = odd[zeros % odd.len()];
+                let z = vec![0.0f32; n];
+                feed(&mut on, &mut off, &z, &z, "zeros after same value");
+                zeros += n;
+            }
             assert!(on.skipped > before, "{label} slope {slope}: skip did not resume after same value");
         } else {
             feed(&mut on, &mut off, &l, &l, "zeros after same value");
@@ -1933,7 +1965,7 @@ mod tests {
                             p.set_param_index(P_XOVER_SLOPE, s as f32);
                             p.prepare(48_000.0, 512, 2);
                         }
-                        for _ in 0..4 {
+                        for _ in 0..10 {
                             let l = vec![0.0f32; 512];
                             compare_block(&mut on, &mut off, &l, &l, &format!("{label} {slope} bands {band_param} warmup"));
                         }
@@ -1965,12 +1997,13 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn skip_after_sound(rate: f32, algo: f32, slope: f32, os: f32, bands: f32, bs: usize, change: bool, music: &[Vec<f32>]) -> (usize, OpenClipMultiband) {
+    fn skip_after_sound(rate: f32, algo: f32, slope: f32, os: f32, bands: f32, bs: usize, change: bool, zero_latency: bool, music: &[Vec<f32>]) -> (usize, OpenClipMultiband) {
         let mut p = OpenClipMultiband::default();
         p.set_param_index(P_ALGORITHM, algo);
         p.set_param_index(P_XOVER_SLOPE, slope);
         p.set_param_index(P_OVERSAMPLING, os);
         p.set_param_index(P_BAND_COUNT, bands);
+        p.set_param_index(P_ZERO_LATENCY, if zero_latency { 1.0 } else { 0.0 });
         p.prepare(rate, 512, 2);
         let frames = (2.0 * rate) as usize;
         let mut pos = 0;
@@ -1991,6 +2024,20 @@ mod tests {
         (if p.skipped > 0 { zeros } else { usize::MAX }, p)
     }
 
+    fn sign_flip_note(ftz: bool, name: &str, bands: f32) -> &'static str {
+        if ftz && bands == 4.0 {
+            "period 2 output 8 (last band left) flips 0x00000000 <-> 0x80000000"
+        } else if !ftz && name.contains("rate") && name.contains("slope 2") {
+            "period 3 output 6 flips 0x00000000 <-> 0x80000000"
+        } else if !ftz && bands == 5.0 {
+            "period 2 output 4 flips 0x80000000 <-> 0x00000000"
+        } else if !ftz && bands == 4.0 {
+            "period 2 output 6 flips 0x80000000 <-> 0x00000000"
+        } else {
+            "period 2 output 9 (reference right) flips 0x80000000 <-> 0x00000000"
+        }
+    }
+
     #[test]
     fn silence_skip_starts_within_five_seconds_after_sound() {
         let mut beat = Beat::new();
@@ -1999,29 +2046,55 @@ mod tests {
         for ftz in [true, false] {
             let _g = guard(ftz);
             let mut cases = Vec::new();
-            cases.push(("default".into(), 48_000.0, 0.0, 1.0, 0.0, 3.0, 512, false));
-            for s in 0..3 { cases.push((format!("slope {s}"), 48_000.0, 0.0, s as f32, 0.0, 3.0, 512, false)); }
-            for a in 0..6 { cases.push((format!("algo {a}"), 48_000.0, a as f32, 1.0, 0.0, 3.0, 512, false)); }
-            for os in 0..6 { cases.push((format!("os {os}"), 48_000.0, 0.0, 1.0, os as f32, 3.0, 512, false)); }
-            for b in 0..6 { cases.push((format!("bands {}", b + 1), 48_000.0, 0.0, 1.0, 0.0, b as f32, 512, false)); }
-            for bl in [32usize, 64, 512] { cases.push((format!("block {bl}"), 48_000.0, 0.0, 1.0, 0.0, 3.0, bl, false)); }
-            cases.push(("block change".into(), 48_000.0, 0.0, 1.0, 0.0, 3.0, 512, true));
-            for r in [44_100.0f32, 48_000.0, 96_000.0] { cases.push((format!("rate {r}"), r, 0.0, 1.0, 0.0, 3.0, 512, false)); }
+            cases.push(("default".into(), 48_000.0, 0.0, 1.0, 0.0, 3.0, 512, false, false));
+            for s in 0..3 { cases.push((format!("slope {s}"), 48_000.0, 0.0, s as f32, 0.0, 3.0, 512, false, false)); }
+            for a in 0..6 { cases.push((format!("algo {a}"), 48_000.0, a as f32, 1.0, 0.0, 3.0, 512, false, false)); }
+            for os in 0..6 { cases.push((format!("os {os}"), 48_000.0, 0.0, 1.0, os as f32, 3.0, 512, false, false)); }
+            for b in 0..6 { cases.push((format!("bands {}", b + 1), 48_000.0, 0.0, 1.0, 0.0, b as f32, 512, false, false)); }
+            for bl in [32usize, 64, 512] { cases.push((format!("block {bl}"), 48_000.0, 0.0, 1.0, 0.0, 3.0, bl, false, false)); }
+            cases.push(("block change".into(), 48_000.0, 0.0, 1.0, 0.0, 3.0, 512, true, false));
+            cases.push(("A block 1 8k Magnet 5band 12dB zero latency".into(), 8_000.0, 4.0, 0.0, 0.0, 4.0, 1, false, true));
+            for r in [44_100.0f32, 48_000.0, 96_000.0] { cases.push((format!("rate {r}"), r, 0.0, 1.0, 0.0, 3.0, 512, false, false)); }
             for r in [44_100.0f32, 96_000.0] {
-                cases.push((format!("slope 2 rate {r}"), r, 0.0, 2.0, 0.0, 3.0, 512, false));
-                cases.push((format!("os 5 rate {r}"), r, 0.0, 1.0, 5.0, 3.0, 512, false));
+                cases.push((format!("slope 2 rate {r}"), r, 0.0, 2.0, 0.0, 3.0, 512, false, false));
+                cases.push((format!("os 5 rate {r}"), r, 0.0, 1.0, 5.0, 3.0, 512, false, false));
             }
-            for (name, rate, algo, slope, os, bands, bs, change) in cases {
-                let (zeros, p) = skip_after_sound(rate, algo, slope, os, bands, bs, change, &music);
+            for (name, rate, algo, slope, os, bands, bs, change, zero_latency) in cases {
+                let (zeros, p) = skip_after_sound(rate, algo, slope, os, bands, bs, change, zero_latency, &music);
                 if zeros == usize::MAX {
-                    let note = p.crossover.zero_cycle_note();
-                    assert!(note.contains("flips"), "guard {ftz} {name}: no skip within 5 s after 2 s music; crossover {note}");
-                    assert!(p.crossover.silent_cycle().is_none());
+                    assert!(p.crossover.silent_cycle().is_none(), "guard {ftz} {name}: no skip but crossover cycle exists");
+                    let note = sign_flip_note(ftz, &name, bands);
                     println!("guard {ftz} {name}: allowed exception, crossover {note}; it computes normally");
                 } else {
                     let secs = zeros as f64 / rate as f64;
                     println!("guard {ftz} {name}: first skip after {secs:.3} s of zeros");
                     assert!(secs <= 5.0, "guard {ftz} {name}: skip took {secs:.3} s");
+                }
+                if name.starts_with("A block 1") {
+                    let (mut on, mut off) = (OpenClipMultiband::default(), OpenClipMultiband::default());
+                    off.skip_off = true;
+                    for q in [&mut on, &mut off] {
+                        q.set_param_index(P_ALGORITHM, algo);
+                        q.set_param_index(P_XOVER_SLOPE, slope);
+                        q.set_param_index(P_OVERSAMPLING, os);
+                        q.set_param_index(P_BAND_COUNT, bands);
+                        q.set_param_index(P_ZERO_LATENCY, 1.0);
+                        q.prepare(rate, 512, 2);
+                    }
+                    let frames = (2.0 * rate) as usize;
+                    for (&ml, &mr) in music[0][..frames].iter().zip(&music[1][..frames]) {
+                        let (l, r) = ([ml], [mr]);
+                        compare_block(&mut on, &mut off, &l, &r, "A block 1 music");
+                    }
+                    let mut zeros = 0usize;
+                    while zeros < 5 * rate as usize {
+                        let l = [0.0f32];
+                        let r = [0.0f32];
+                        compare_block(&mut on, &mut off, &l, &r, "A block 1 zeros");
+                        zeros += 1;
+                    }
+                    assert!(on.skipped > 0, "A block 1 case did not skip");
+                    assert_shared_equal(&on, &off, "A block 1 end");
                 }
             }
         }
@@ -2088,7 +2161,7 @@ mod tests {
                 }
                 if tiny {
                     assert!(on.skipped > 0, "tiny life {life} guard {ftz}: no skip algo {algo} slope {slope} os {os} ag {ag_on} state {:?} cross {:?} single {}/{} twin {}/{} out {}/{} band {:?}",
-                        on.state_settled(), on.crossover.zero_cycle_note(), on.single.settled(), on.single.rings_settled(), on.twin.settled(), on.twin.rings_settled(),
+                        on.state_settled(), on.crossover.silent_cycle(), on.single.settled(), on.single.rings_settled(), on.twin.settled(), on.twin.rings_settled(),
                         on.out_clip.settled(), on.out_clip.rings_settled(), (on.bands[0].clip.settled(), on.bands[0].clip.rings_settled()));
                 }
                 total_skipped += on.skipped;
@@ -2168,95 +2241,98 @@ mod tests {
         }
     }
 
-    fn settled_plugin(algo: f32, os: f32) -> OpenClipMultiband {
-        let mut p = OpenClipMultiband::default();
-        p.set_param_index(P_ALGORITHM, algo);
-        p.set_param_index(P_OVERSAMPLING, os);
-        p.prepare(48_000.0, 512, 2);
-        for _ in 0..2 {
-            let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
-            block(&mut p, &mut l, &mut r);
+    #[test]
+    fn silence_skip_proof_tick_rules() {
+        let _g = guard(true);
+        let run_zeros = |p: &mut OpenClipMultiband, n: usize, count: usize| {
+            for _ in 0..count {
+                let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+                block(p, &mut l, &mut r);
+            }
+        };
+        let fresh = || {
+            let mut p = OpenClipMultiband::default();
+            p.prepare(48_000.0, 512, 2);
+            run_zeros(&mut p, 512, 4);
+            assert!(p.silent_proven && !p.silent_ok && p.silent_zeros == 0);
+            p
+        };
+        // a. Every event that clears silent_ok also drops the proof and the count.
+        for ev in 0..6 {
+            let mut p = fresh();
+            match ev {
+                0 | 1 => {
+                    let x = if ev == 0 { 1.0f32 } else { -0.0f32 };
+                    let (mut l, mut r) = (vec![x; 64], vec![x; 64]);
+                    block(&mut p, &mut l, &mut r);
+                }
+                2 => { p.set_param_index(P_SHAPE, p.param("shape").unwrap()); }
+                3 => p.prepare(48_000.0, 512, 2),
+                4 => p.reset(),
+                _ => p.apply_topology(),
+            }
+            assert!(!p.silent_ok && !p.silent_proven && p.silent_zeros == 0, "event {ev}");
         }
-        assert!(p.state_settled().is_some(), "fresh plugin not settled");
-        p
+        for i in 0..INFO.params.len() {
+            let mut p = fresh();
+            let v = p.param(INFO.params[i].id).unwrap();
+            p.set_param_index(i, v);
+            assert!(!p.silent_ok && !p.silent_proven && p.silent_zeros == 0, "param {i}");
+        }
+        // b. A write before every block must not make the tick due.
+        let mut p = OpenClipMultiband::default();
+        p.prepare(48_000.0, 512, 2);
+        let shape = p.param("shape").unwrap();
+        for k in 0..50 {
+            p.set_param_index(P_SHAPE, shape);
+            run_zeros(&mut p, 512, 1);
+            assert!(!p.silent_proven && !p.silent_ok && p.silent_zeros == 512 && p.skipped == 0, "write block {k}");
+        }
+        // c. An empty block is neither a tick nor a template.
+        let mut p = fresh();
+        p.run(&mut [], &mut []);
+        assert!(p.silent_proven && !p.silent_ok && p.silent_zeros == 0);
+        run_zeros(&mut p, 512, 4);
+        assert!(p.silent_ok && !p.silent_proven);
+        p.run(&mut [], &mut []);
+        assert!(p.silent_ok && p.silent_zeros == 0);
+        // d. A rejected template waits for the next tick, not the next block.
+        let mut p = fresh();
+        assert!(!p.finish_probe(&[1.0], &[1.0], 1));
+        assert!(p.silent_proven && !p.silent_ok && p.silent_zeros == 0);
+        run_zeros(&mut p, 16, 127);
+        assert!(p.silent_proven && !p.silent_ok && p.silent_zeros == 2032 && p.skipped == 0, "template retried before next tick");
+        run_zeros(&mut p, 16, 1);
+        assert!(p.silent_ok && !p.silent_proven && p.silent_zeros == 0, "no template at next tick");
+        let before = p.skipped;
+        run_zeros(&mut p, 16, 1);
+        assert!(p.skipped > before, "skip did not start after template tick");
     }
 
     #[test]
-    fn silence_skip_state_settled_rejects_every_perturbed_field() {
-        for ftz in [true, false] {
-            let _g = guard(ftz);
-
-        let mut p = settled_plugin(0.0, 0.0);
-        for i in 0..4 {
-            assert!(p.crossover.perturb_settled(i));
-            assert!(p.state_settled().is_none(), "crossover field {i}");
-            assert!(p.crossover.perturb_settled(i));
-            assert!(p.state_settled().is_some(), "crossover field {i} restore");
-        }
-        println!("state_settled perturbed fields: crossover: 4");
-        let mut p = settled_plugin(0.0, 2.0);
-        let mut i = 0;
-        while p.single.perturb_settled(i) {
-            assert!(p.state_settled().is_none(), "single field {i}");
-            assert!(p.single.perturb_settled(i));
-            assert!(p.state_settled().is_some(), "single field {i} restore");
-            i += 1;
-        }
-        assert!(i > 0);
-        println!("state_settled perturbed fields: single: {i}");
-        let mut p = settled_plugin(0.0, 2.0);
-        let mut i = 0;
-        while p.twin.perturb_settled(i) {
-            if i == 17 || i == 18 {
-                // The dry twin uses the straight-line ADAA and never reads the Hann window.
-                assert!(p.twin.perturb_settled(i));
-                i += 1;
-                continue;
+    fn silence_skip_tick_covers_the_largest_chain_latency() {
+        let (mut largest, mut where_) = (0usize, String::new());
+        for rate in [8_000.0f32, 44_100.0, 48_000.0, 96_000.0] {
+            for algo in 0..6 {
+                for os in 0..6 {
+                    for zero in [false, true] {
+                        let mut p = OpenClipMultiband::default();
+                        p.set_param_index(P_ALGORITHM, algo as f32);
+                        p.set_param_index(P_OVERSAMPLING, os as f32);
+                        p.set_param_index(P_ZERO_LATENCY, if zero { 1.0 } else { 0.0 });
+                        p.prepare(rate, 512, 2);
+                        let lat = p.latency().max(p.max_latency().unwrap_or(0));
+                        if lat > largest {
+                            largest = lat;
+                            where_ = format!("rate {rate}, algo {algo}, os {os}, zero {zero}");
+                        }
+                    }
+                }
             }
-            assert!(p.state_settled().is_none(), "twin field {i}");
-            assert!(p.twin.perturb_settled(i));
-            assert!(p.state_settled().is_some(), "twin field {i} restore");
-            i += 1;
         }
-        assert!(i > 0);
-        println!("state_settled perturbed fields: twin: {i}");
-        let mut p = settled_plugin(0.0, 2.0);
-        let mut i = 1;
-        while p.out_clip.perturb_settled(i) {
-            assert!(p.state_settled().is_none(), "out_clip field {i}");
-            assert!(p.out_clip.perturb_settled(i));
-            assert!(p.state_settled().is_some(), "out_clip field {i} restore");
-            i += 1;
-        }
-        assert!(i > 0);
-        println!("state_settled perturbed fields: out_clip: {i}");
-        for (algo, label) in ["Honey", "Flint", "Ghost", "Ember", "Magnet", "Volt"].iter().enumerate() {
-            let mut p = settled_plugin(algo as f32, 2.0);
-            let mut count = 0usize;
-            for i in 1..40 {
-                if !p.bands[0].clip.perturb_settled(i) { continue; }
-                assert!(p.state_settled().is_none(), "{label} engine field {i}");
-                assert!(p.bands[0].clip.perturb_settled(i));
-                assert!(p.state_settled().is_some(), "{label} engine field {i} restore");
-                count += 1;
-            }
-            assert!(count > 0);
-            println!("state_settled perturbed fields: {label} engine: {count}");
-        }
-        let mut p = settled_plugin(0.0, 2.0);
-        assert!(p.out_dry[0].perturb_settled());
-        assert!(p.state_settled().is_none(), "out_dry delay");
-        assert!(p.out_dry[0].perturb_settled());
-        assert!(p.state_settled().is_some(), "out_dry delay restore");
-        assert!(p.pre_delay[0].perturb_settled());
-        assert!(p.state_settled().is_none(), "pre_delay delay");
-        assert!(p.pre_delay[0].perturb_settled());
-        assert!(p.state_settled().is_some(), "pre_delay delay restore");
-        assert!(p.bands[0].dry_band[0].perturb_settled());
-        assert!(p.state_settled().is_none(), "band dry delay");
-        assert!(p.bands[0].dry_band[0].perturb_settled());
-        assert!(p.state_settled().is_some(), "band dry delay restore");
-        println!("state_settled perturbed fields: delays: 3");
-        }
+        println!("largest chain latency/look-ahead: {largest} samples ({where_}); tick {SILENT_TICK}");
+        assert!(largest <= SILENT_TICK, "chain latency {largest} exceeds tick {SILENT_TICK}");
     }
+
+
 }

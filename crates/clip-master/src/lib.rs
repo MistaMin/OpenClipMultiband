@@ -563,32 +563,6 @@ impl Master {
         })
     }
 
-    pub fn perturb_settled_inner(&mut self, which: usize) -> bool {
-        let bit = |v: &mut f32| *v = f32::from_bits(v.to_bits() ^ 1);
-        match which {
-            0 => self.active = !self.active,
-            1 => self.current.ceiling = f32::from_bits(self.current.ceiling.to_bits() ^ (1 << 20)),
-            2 => self.current.shape = f32::from_bits(self.current.shape.to_bits() ^ (1 << 20)),
-            3 => self.current.character = f32::from_bits(self.current.character.to_bits() ^ (1 << 20)),
-            4 => self.target.ceiling = f32::from_bits(self.target.ceiling.to_bits() ^ (1 << 20)),
-            5 => self.envelope = f64::from_bits(self.envelope.to_bits() ^ (1u64 << 40)),
-            6 => self.gain_history[0] = f64::from_bits(self.gain_history[0].to_bits() ^ 1),
-            7 => bit(&mut self.ch[0].up.samples[0]),
-            8 => bit(&mut self.ch[0].inner_up.samples[0]),
-            9 => bit(&mut self.ch[0].top_up.samples[0]),
-            10 => bit(&mut self.ch[0].top_down.even.samples[0]),
-            11 => bit(&mut self.ch[0].top_down.odd.samples[0]),
-            12 => bit(&mut self.ch[0].inner_down.even.samples[0]),
-            13 => bit(&mut self.ch[0].inner_down.odd.samples[0]),
-            14 => bit(&mut self.ch[0].down.even.samples[0]),
-            15 => bit(&mut self.ch[0].down.odd.samples[0]),
-            16 => bit(&mut self.ch[0].intervals.samples[0]),
-            17 => bit(&mut self.ch[0].audio.samples[0]),
-            18 => bit(&mut self.ch[0].last_quarter),
-            _ => return false,
-        }
-        true
-    }
 }
 
 impl ClipEngine for Master {
@@ -641,7 +615,6 @@ impl ClipEngine for Master {
     }
     fn settled(&self) -> bool { self.settled_inner() }
     fn rings_settled(&self) -> bool { self.rings_settled_inner() }
-    fn perturb_settled(&mut self, which: usize) -> bool { self.perturb_settled_inner(which) }
     fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
@@ -719,7 +692,6 @@ impl Master {
         }
     }
 }
-
 
 #[cfg(test)]
 mod lanes_test {

@@ -55,8 +55,6 @@ pub trait ClipEngine: Send {
     fn rings_settled(&self) -> bool { true }
     /// Advances the state positions that a zero sample would move and that can be seen later.
     fn advance_zero(&mut self, _frames: usize) {}
-    #[doc(hidden)]
-    fn perturb_settled(&mut self, _which: usize) -> bool { false }
 }
 
 pub mod shaper;
