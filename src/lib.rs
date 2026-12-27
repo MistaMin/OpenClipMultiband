@@ -310,6 +310,7 @@ pub struct OpenClipMultiband {
     dip: f32,
     dip_step: f32,
     autogain: autogain::AutoGain,
+    offline: bool,
     delta: bool,
     delta_mix: f32,
     delta_step: f32,
@@ -447,6 +448,7 @@ impl Default for OpenClipMultiband {
             dip: 1.0,
             dip_step: 1.0,
             autogain: autogain::AutoGain::new(48_000.0, false),
+            offline: false,
             delta: false,
             delta_mix: 0.0,
             delta_step: 1.0,
@@ -500,6 +502,13 @@ impl OpenClipMultiband {
         self.silent_ok = false;
         self.silent_proven = false;
         self.silent_zeros = 0;
+    }
+
+    /// An export starts with nothing learned before it, so each one is the same. Playback keeps what
+    /// Auto Gain has learned: hosts reset at every start and every seek.
+    fn restart_auto_gain(&mut self) {
+        self.clear_silent();
+        self.autogain = autogain::AutoGain::new(self.sample_rate, self.values[P_AUTO_GAIN] >= 0.5);
     }
 
     fn apply_topology(&mut self) {
@@ -1038,6 +1047,13 @@ impl Plugin for OpenClipMultiband {
         self.shared.set_sample_rate(sr);
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        if offline && !self.offline {
+            self.restart_auto_gain();
+        }
+        self.offline = offline;
+    }
+
     fn reset(&mut self) {
         self.clear_silent();
         self.crossover.reset();
@@ -1059,6 +1075,9 @@ impl Plugin for OpenClipMultiband {
         self.out_gain = self.out_gain_target;
         self.blend = self.blend_target;
         self.mix = self.mix_target;
+        if self.offline {
+            self.restart_auto_gain();
+        }
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
@@ -2356,6 +2375,42 @@ mod tests {
             }
             assert!(on.skipped > before, "skip did not resume after the bypass fade");
             assert_shared_equal(&on, &off, &format!("384k bypass fade ftz {ftz}"));
+        }
+    }
+
+    /// An export that starts in skipped silence begins with a fresh Auto Gain, like one without the skip.
+    #[test]
+    fn silence_skip_matches_no_skip_when_an_export_starts_in_silence() {
+        for reset in [false, true] {
+            let _g = guard(true);
+            let mut on = OpenClipMultiband::default();
+            let mut off = OpenClipMultiband::default();
+            off.skip_off = true;
+            let both = |on: &mut OpenClipMultiband, off: &mut OpenClipMultiband, k: usize, gain: f32| {
+                let l: Vec<f32> = (0..512).map(|i| gain * ((k * 512 + i) as f32 * 0.05).sin()).collect();
+                let (mut al, mut ar, mut bl, mut br) = (l.clone(), l.clone(), l.clone(), l);
+                block(on, &mut al, &mut ar);
+                block(off, &mut bl, &mut br);
+                assert!(al.iter().chain(&ar).map(|v| v.to_bits()).eq(bl.iter().chain(&br).map(|v| v.to_bits())), "reset {reset}: output, block {k}");
+            };
+            for p in [&mut on, &mut off] {
+                p.set_param_index(P_AUTO_GAIN, 1.0);
+                p.set_param("output", 12.0);
+                p.prepare(48_000.0, 512, 2);
+            }
+            for k in 0..200 { both(&mut on, &mut off, k, 0.02); }
+            for k in 0..400 { both(&mut on, &mut off, k, 0.0); }
+            assert!(on.skipped > 0 && on.silent_ok, "silence did not skip");
+            for p in [&mut on, &mut off] {
+                p.set_offline(true);
+                if reset { p.reset(); }
+            }
+            assert!(!on.silent_ok && !on.silent_proven && on.silent_zeros == 0, "the skip outlived the start of the export");
+            let before = on.skipped;
+            for k in 0..400 { both(&mut on, &mut off, k, 0.0); }
+            assert!(on.skipped > before, "skip did not resume in the export");
+            for k in 0..50 { both(&mut on, &mut off, k, 0.02); }
+            assert_shared_equal(&on, &off, &format!("export in silence, reset {reset}"));
         }
     }
 
