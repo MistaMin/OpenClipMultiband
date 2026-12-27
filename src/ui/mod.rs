@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 pub mod analyser;
+pub mod fast;
 pub mod history;
 pub mod kit;
 #[cfg(target_os = "macos")]
@@ -27,12 +28,16 @@ mod popx11;
 pub mod raster;
 pub mod theme;
 
+/// Tests that render or set the device scale share one lock: the scale is process-wide.
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::sync::Arc;
 
 use openplugin::core::editor::{AccessAction, AccessNode, AccessRange, DamageRect, DamageTracker, Key, Modifiers, ParamMenu, ParamMenuAction, SizeRange, TextEdit, Tooltip};
 use openplugin::core::{Editor, EditorHost, EditorState, Frame};
 use openplugin::dri::goodlookindri::scene::{Point, Rect, Scene};
-use openplugin::dri::{ControlSet, SceneCanvas};
+use openplugin::dri::ControlSet;
 
 use crate::crossover::{FREQ_MAX, FREQ_MIN};
 use crate::shared::{HistCol, Shared, HIST_LANES};
@@ -207,7 +212,6 @@ pub fn settle_scales(scales: &mut [f32; HIST_LANES], targets: &[f32; HIST_LANES]
 /// The history in `r`: per lane the original (red where it was clipped off) and the result, the
 /// lane's ceiling and its name, each lane drawn to `scales`. Shared by the editor and the pop-out.
 pub fn paint_history(s: &mut Scene, t: &Theme, r: R, cols: &[HistCol], values: &[f32], scales: &[f32; HIST_LANES]) {
-    kit::plot(s, t, r);
     let n = active_bands_of(values);
     let right = r.0 + r.2 - 2.0;
     let m = cols.len().min((r.2 - 4.0).max(0.0) as usize);
@@ -298,8 +302,10 @@ pub struct ClipEditor {
     xover_moved: bool,
     modifiers: Modifiers,
     keys_active: bool,
-    canvas: SceneCanvas,
+    canvas: fast::Canvas,
     damage: DamageTracker,
+    /// The scale asked for when another one was found while painting or the first frame at a new scale, and what the canvas made of it.
+    own_scale: (f32, f32),
     /// The open Algorithm or Anti-Alias list.
     popover: Option<kit::Popover>,
     /// The history is open in a window of its own.
@@ -311,6 +317,18 @@ pub struct ClipEditor {
     /// The active curve, sampled, and the settings it was sampled at.
     curve: Vec<f32>,
     curve_key: Option<Vec<u32>>,
+    /// The key the cached static layer was painted for (see `layer_key`).
+    layer_key: Option<u64>,
+    /// Ring heads of the last copies, and the lanes' targets and values they were taken from.
+    hist_head: Option<usize>,
+    tap_head: Option<usize>,
+    hist_target: [f32; HIST_LANES],
+    target_values: Vec<f32>,
+    /// The spectra's sample rate, and whether the bands have settled to the current taps.
+    spec_sr: Option<u32>,
+    spec_rest: bool,
+    /// Scratch for the newest taps when the head moved.
+    tap_new: Vec<f32>,
 }
 
 pub fn make_editor(host: EditorHost) -> Option<Box<dyn Editor>> {
@@ -335,14 +353,23 @@ impl ClipEditor {
             xover_moved: false,
             modifiers: Modifiers::NONE,
             keys_active: true,
-            canvas: SceneCanvas::new(WIDTH as f32, HEIGHT as f32),
+            canvas: fast::Canvas::new(WIDTH as f32, HEIGHT as f32),
             damage: DamageTracker::new(),
+            own_scale: (0.0, 0.0),
             popover: None,
             popped: false,
             hist_scale: [0.0; HIST_LANES],
             drawing: None,
             curve: vec![0.0; TAB],
             curve_key: None,
+            layer_key: None,
+            hist_head: None,
+            tap_head: None,
+            hist_target: [0.0; HIST_LANES],
+            target_values: Vec::new(),
+            spec_sr: None,
+            spec_rest: false,
+            tap_new: vec![0.0; MB_SPEC_SIZE],
         };
         e.build();
         e.refresh_curve();
@@ -594,6 +621,26 @@ impl ClipEditor {
         (u, v)
     }
 
+    /// What the static layer paints from: the theme, the scale, the band layout, the curve
+    /// switch, the solo and mute states.
+    fn layer_key(&self, scale: f32) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
+        mix(self.theme as u64);
+        mix(u64::from(scale.to_bits()));
+        for p in [P_BAND_COUNT, P_BANDS_OPEN, P_CURVE_ON] {
+            mix(u64::from(self.values[p].to_bits()));
+        }
+        for v in &self.values[P_XOVER_BASE..P_XOVER_BASE + MAX_SPLITS] {
+            mix(u64::from(v.to_bits()));
+        }
+        for bl in BANDS.iter() {
+            mix(u64::from(self.values[bl.solo].to_bits()));
+            mix(u64::from(self.values[bl.mute].to_bits()));
+        }
+        h
+    }
+
     // ---- painting ----
 
     fn paint_layer(&self, s: &mut Scene) {
@@ -637,35 +684,10 @@ impl ClipEditor {
         plate_label(s, t, WAVE_VIEW.0 + 3.0, wave_y(0.0) + 5.0, "+6 dB OVER", t.dim);
         kit::dashed_h(s, CURVE_VIEW.0 + 2.0, CURVE_VIEW.0 + CURVE_VIEW.2 - 2.0, curve_y(1.0), 3.0, 3.0, t.over.with_alpha(0.7), 1.0);
         kit::dashed(s, &[Point::new(curve_x(0.0), curve_y(0.0)), Point::new(curve_x(CURVE_TOP), curve_y(CURVE_TOP))], 3.0, 3.0, t.dim, 1.0);
-        let half = TAB / 2;
-        let curve_pts: Vec<Point> = (half..TAB)
-            .map(|i| {
-                let u = (i as f32 / (TAB - 1) as f32 * 2.0 - 1.0) * U_RANGE;
-                Point::new(curve_x(u), curve_y(self.curve[i]))
-            })
-            .collect();
-        kit::curve(s, curve_pts, t.accent, 2.0);
-        if self.drawn_on() {
-            for k in 1..=CURVE_POINTS {
-                let u = 2.0 * k as f32 / CURVE_POINTS as f32;
-                let v = self.values[P_CURVE_BASE + k - 1] / 100.0;
-                s.fill_ellipse_solid(Scene::ellipse_at(Point::new(curve_x(u), curve_y(v)), 2.5), t.text);
-            }
-        }
         for v in [-1.0f32, 1.0] {
             kit::dashed_h(s, WAVE_VIEW.0 + 2.0, WAVE_VIEW.0 + WAVE_VIEW.2 - 2.0, wave_y(v), 3.0, 3.0, t.over.with_alpha(0.7), 1.0);
         }
         s.line(Point::new(WAVE_VIEW.0, wave_y(0.0)), Point::new(WAVE_VIEW.0 + WAVE_VIEW.2, wave_y(0.0)), t.grid_strong, 1.0);
-        let wave = |f: &dyn Fn(f32) -> f32| -> Vec<Point> {
-            (0..=112)
-                .map(|i| {
-                    let ph = i as f32 / 112.0 * 2.0 * std::f32::consts::PI;
-                    Point::new(WAVE_VIEW.0 + WAVE_VIEW.2 * i as f32 / 112.0, wave_y(f(2.0 * ph.sin())))
-                })
-                .collect()
-        };
-        kit::curve(s, wave(&|u| u), t.dim, 1.0);
-        kit::curve(s, wave(&|u| self.curve_at(u)), t.accent, 2.0);
 
         // Crossover strip.
         let n = self.active_bands();
@@ -730,12 +752,43 @@ impl ClipEditor {
         kit::inset(s, t, MIX_PANEL, 7.0);
         s.text(Point::new(MIX_PANEL.0 + 10.0, OUT_ON_RECT.1 + 9.0), "MIX & OUTPUT", t.text, 9.0, false);
 
-        let focused_param = self.focused_param();
-        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
+        for cell in &self.cells {
             kit::paint_static(s, t, cell);
-            kit::paint_value(s, t, cell, c, c.value(), focused_param == Some(cell.param));
         }
-        // The pencil on its button.
+        kit::plot(s, t, HIST_RECT);
+    }
+
+    /// The curve view and the sine through it: what the algorithm and its settings draw.
+    fn paint_curve(&self, s: &mut Scene, t: &Theme) {
+        let half = TAB / 2;
+        let curve_pts: Vec<Point> = (half..TAB)
+            .map(|i| {
+                let u = (i as f32 / (TAB - 1) as f32 * 2.0 - 1.0) * U_RANGE;
+                Point::new(curve_x(u), curve_y(self.curve[i]))
+            })
+            .collect();
+        kit::curve(s, curve_pts, t.accent, 2.0);
+        if self.drawn_on() {
+            for k in 1..=CURVE_POINTS {
+                let u = 2.0 * k as f32 / CURVE_POINTS as f32;
+                let v = self.values[P_CURVE_BASE + k - 1] / 100.0;
+                s.fill_ellipse_solid(Scene::ellipse_at(Point::new(curve_x(u), curve_y(v)), 2.5), t.text);
+            }
+        }
+        let wave = |f: &dyn Fn(f32) -> f32| -> Vec<Point> {
+            (0..=112)
+                .map(|i| {
+                    let ph = i as f32 / 112.0 * 2.0 * std::f32::consts::PI;
+                    Point::new(WAVE_VIEW.0 + WAVE_VIEW.2 * i as f32 / 112.0, wave_y(f(2.0 * ph.sin())))
+                })
+                .collect()
+        };
+        kit::curve(s, wave(&|u| u), t.dim, 1.0);
+        kit::curve(s, wave(&|u| self.curve_at(u)), t.accent, 2.0);
+    }
+
+    /// The pencil on its button.
+    fn paint_pencil(&self, s: &mut Scene, t: &Theme) {
         let (px, py) = (PENCIL_RECT.0 + PENCIL_RECT.2 * 0.5, PENCIL_RECT.1 + PENCIL_RECT.3 * 0.5);
         let ink = if self.drawn_on() { t.on_accent } else { t.text };
         s.line(Point::new(px - 5.0, py + 5.0), Point::new(px + 4.0, py - 4.0), ink, 3.0);
@@ -752,6 +805,12 @@ impl ClipEditor {
 
     fn paint_live(&self, s: &mut Scene) {
         let t = self.t();
+        self.paint_curve(s, t);
+        let focused_param = self.focused_param();
+        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
+            kit::paint_value(s, t, cell, c, c.value(), focused_param == Some(cell.param));
+        }
+        self.paint_pencil(s, t);
 
         paint_history(s, t, HIST_RECT, &self.history, &self.values, &self.hist_scale);
         if pops::SUPPORTED {
@@ -801,6 +860,9 @@ impl Editor for ClipEditor {
 
     fn bind(&mut self, state: Option<EditorState>) {
         self.shared = state.and_then(|s| s.downcast::<Shared>().ok());
+        self.hist_head = None;
+        self.tap_head = None;
+        self.spec_rest = false;
     }
 
     fn param_changed(&mut self, index: usize, plain: f32) {
@@ -819,24 +881,129 @@ impl Editor for ClipEditor {
 
     fn tick(&mut self, dt: f32) {
         let Some(sh) = self.shared.clone() else { return };
-        self.history = sh.read_history((HIST_RECT.2 - 4.0) as usize);
-        settle_scales(&mut self.hist_scale, &lane_targets(&self.history, &self.values), dt);
-        self.popped = pops::is_open(&sh);
-        self.auto_gain_db = sh.auto_gain_db();
-        for (c, tap) in self.taps.iter_mut().enumerate() {
-            sh.read_tap(c, tap);
+        let mut dirty = false;
+        let (hist_head, tap_head) = sh.ring_heads();
+        let col_eq = |a: &HistCol, b: &HistCol| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits());
+        let mut targets_dirty = false;
+        if self.hist_head != Some(hist_head) {
+            let n = (HIST_RECT.2 - 4.0) as usize;
+            let d = self.hist_head.map_or(0, |h| hist_head.wrapping_sub(h));
+            let mut same = false;
+            if d > 0 && d <= n && self.history.len() == n {
+                let tail = sh.read_history(d);
+                if sh.ring_heads().0 == hist_head && tail.len() == d {
+                    same = (0..n - d).all(|i| col_eq(&self.history[i], &self.history[i + d]))
+                        && tail.iter().zip(&self.history[n - d..]).all(|(a, b)| col_eq(a, b));
+                }
+            }
+            if same {
+                self.hist_head = Some(hist_head);
+            } else {
+                let history = sh.read_history(n);
+                self.hist_head = if sh.ring_heads().0 == hist_head { Some(hist_head) } else { None };
+                let same = history.len() == self.history.len() && history.iter().zip(&self.history).all(|(a, b)| col_eq(a, b));
+                if !same {
+                    self.history = history;
+                    dirty = true;
+                    targets_dirty = true;
+                }
+            }
+        }
+        if self.target_values.len() != self.values.len()
+            || self.values.iter().zip(&self.target_values).any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            self.target_values.clear();
+            self.target_values.extend_from_slice(&self.values);
+            targets_dirty = true;
+        }
+        if targets_dirty {
+            self.hist_target = lane_targets(&self.history, &self.values);
+        }
+        let mut scales = self.hist_scale;
+        if scales.iter().zip(&self.hist_target).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            settle_scales(&mut scales, &self.hist_target, dt);
+            if scales.iter().zip(&self.hist_scale).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                dirty = true;
+                self.hist_scale = scales;
+            }
+        }
+        let popped = pops::is_open(&sh);
+        if popped != self.popped {
+            dirty = true;
+            self.popped = popped;
+        }
+        let auto_gain_db = sh.auto_gain_db();
+        if auto_gain_db.to_bits() != self.auto_gain_db.to_bits() {
+            dirty = true;
+            self.auto_gain_db = auto_gain_db;
+        }
+        if self.tap_head != Some(tap_head) {
+            let n = self.taps[0].len();
+            let d = self.tap_head.map_or(0, |h| tap_head.wrapping_sub(h));
+            if d > 0 && d <= n {
+                let mut changed = false;
+                for (c, tap) in self.taps.iter_mut().enumerate() {
+                    sh.read_tap(c, &mut self.tap_new[..d]);
+                    let same = tap[..n - d].iter().zip(&tap[d..]).all(|(x, y)| x.to_bits() == y.to_bits())
+                        && self.tap_new[..d].iter().zip(&tap[n - d..]).all(|(x, y)| x.to_bits() == y.to_bits());
+                    if !same {
+                        tap.copy_within(d..n, 0);
+                        tap[n - d..].copy_from_slice(&self.tap_new[..d]);
+                        changed = true;
+                    }
+                }
+                if sh.ring_heads().1 != tap_head {
+                    for (c, tap) in self.taps.iter_mut().enumerate() {
+                        sh.read_tap(c, tap);
+                    }
+                    self.tap_head = None;
+                    self.spec_rest = false;
+                } else {
+                    self.tap_head = Some(tap_head);
+                    if changed {
+                        self.spec_rest = false;
+                    }
+                }
+            } else {
+                for (c, tap) in self.taps.iter_mut().enumerate() {
+                    sh.read_tap(c, tap);
+                }
+                self.tap_head = if sh.ring_heads().1 == tap_head { Some(tap_head) } else { None };
+                self.spec_rest = false;
+            }
         }
         let sr = sh.sample_rate();
-        let [a, b, c, d] = &self.taps;
-        self.mb_spec[0].update(a, Some(b), sr, dt);
-        self.mb_spec[1].update(c, Some(d), sr, dt);
+        if self.spec_sr != Some(sr.to_bits()) {
+            self.spec_sr = Some(sr.to_bits());
+            self.spec_rest = false;
+        }
+        if !self.spec_rest {
+            let old: [[f32; MB_SPEC_BINS]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| self.mb_spec[k].db[i]));
+            let [a, b, c, d] = &self.taps;
+            self.mb_spec[0].update(a, Some(b), sr, dt);
+            self.mb_spec[1].update(c, Some(d), sr, dt);
+            let changed = (0..2).any(|k| self.mb_spec[k].db.iter().zip(&old[k]).any(|(a, b)| a.to_bits() != b.to_bits()));
+            if changed {
+                dirty = true;
+            } else {
+                // No band moved: where a fall would move it, each band equals its input level.
+                let fall = analyser::DECAY_DB_S * dt.max(0.0);
+                self.spec_rest = dt > 0.0 && old.iter().flatten().all(|&x| x - fall < x);
+            }
+        }
         let (pin, pout) = sh.take_peaks();
         let fall = 24.0 * dt;
+        let old = self.meters;
         for c in 0..2 {
             self.meters[0][c] = to_db(pin[c]).max(self.meters[0][c] - fall);
             self.meters[1][c] = to_db(pout[c]).max(self.meters[1][c] - fall);
         }
-        self.damage.add_all();
+        if self.meters.iter().flatten().zip(old.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            dirty = true;
+        }
+        if dirty {
+            self.damage.add_all();
+        }
     }
 
     fn damage(&mut self) -> Option<Vec<DamageRect>> {
@@ -847,25 +1014,28 @@ impl Editor for ClipEditor {
     fn render(&mut self, scale: f32) -> Frame<'_> {
         self.sync();
         self.refresh_curve();
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
-        mix(self.theme as u64);
-        for v in &self.values {
-            mix(v.to_bits() as u64);
-        }
-        let focused_param = self.focused_param();
-        for (cell, c) in self.cells.iter().zip(self.controls.iter()) {
-            mix(cell.param as u64);
-            mix(c.value().to_bits() as u64);
-            mix(u64::from(c.hover()) | (u64::from(c.pressed()) << 1) | (u64::from(focused_param == Some(cell.param)) << 2));
-        }
+        let h = self.layer_key(scale);
+        let rebuild = self.layer_key != Some(h);
         let mut layer = Scene::new();
-        self.paint_layer(&mut layer);
+        if rebuild {
+            self.paint_layer(&mut layer);
+        }
+        let _one = fast::SCENE.lock().unwrap_or_else(|p| p.into_inner());
+        if self.own_scale.0 == scale { openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1); }
         let mut live = Scene::new();
         self.paint_live(&mut live);
         let damage = self.damage.pending();
-        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        self.damage.clear();
+        let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
+        let mut own = built_at;
+        let frame = self.canvas.frame_damaged(scale, h, |dl| dl.append(layer), |dl| { own = openplugin::dri::goodlookindri::hardware::device_scale(); dl.append(live) }, damage);
+        self.layer_key = Some(h);
+        // The first frame at a scale, or one built at another: once more at our own.
+        if self.own_scale.0 != scale || built_at != own {
+            self.own_scale = (scale, own);
+            self.damage.add_all();
+        } else {
+            self.damage.clear();
+        }
         frame
     }
 
@@ -1238,6 +1408,34 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// The page's layer key includes the theme, so after a theme change it matches a new page.
+    #[test]
+    fn theme_change_repaints_page_like_a_fresh_one() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = load_theme();
+        store_theme(ThemeId::Light);
+        let shared_old = Arc::new(Shared::default());
+        feed(&shared_old, 700, 1.4);
+        let shared_fresh = Arc::new(Shared::default());
+        feed(&shared_fresh, 700, 1.4);
+        let mut e = editor(4);
+        e.bind(Some(shared_old as EditorState));
+        e.tick(1.0 / 30.0);
+        let _ = e.render(1.0);
+        e.mouse_down(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0, 1);
+        e.mouse_up(THEME_BUTTON.0 + 10.0, THEME_BUTTON.1 + 10.0);
+        e.tick(1.0 / 30.0);
+        let got = e.render(1.0).pixels.to_vec();
+        let mut fresh = editor(4);
+        fresh.bind(Some(shared_fresh as EditorState));
+        fresh.tick(1.0 / 30.0);
+        fresh.tick(1.0 / 30.0);
+        let want = fresh.render(1.0).pixels.to_vec();
+        store_theme(old);
+        let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "{diff} pixels differ from a freshly made page after a theme change");
+    }
+
     #[test]
     fn lane_zoom_rises_at_once_and_falls_slowly() {
         let mut scales = [0.0f32; HIST_LANES];
@@ -1258,6 +1456,257 @@ mod tests {
     }
 
     #[test]
+    fn tick_matches_the_plain_update_bit_for_bit() {
+        fn hist_bits(a: &[HistCol], b: &[HistCol]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| x.iter().flatten().zip(y.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits()))
+        }
+        fn flat_bits(a: &[f32], b: &[f32]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        let shared = Arc::new(Shared::default());
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        let dt = 1.0 / 30.0;
+        let mut p_history: Vec<HistCol> = Vec::new();
+        let mut p_scales = [0.0f32; HIST_LANES];
+        let mut p_popped = false;
+        let mut p_ag = 0.0f32;
+        let mut p_taps: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; MB_SPEC_SIZE]);
+        let mut p_spec: [analyser::Spectrum; 2] = std::array::from_fn(|_| analyser::Spectrum::new(MB_SPEC_SIZE, MB_SPEC_BINS, FREQ_MIN, FREQ_MAX));
+        let mut p_meters = [[-200.0f32; 2]; 2];
+        let push_taps = |n: u32| {
+            let pre: Vec<f32> = (0..900).map(|i| 0.4 * ((i + n as usize * 37) as f32 * 0.013).sin() + 0.1 * ((i + n as usize * 37) as f32 * 0.19).cos()).collect();
+            let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.25, 0.25)).collect();
+            shared.push_taps([&pre, &pre], [&post, &post]);
+        };
+        feed(&shared, 700, 1.4);
+        push_taps(1);
+        let mut rested = 0;
+        let mut silent_same = 0;
+        for k in 0..540 {
+            if k == 20 {
+                feed(&shared, 5, 1.6);
+                push_taps(2);
+                shared.set_auto_gain(-1.5);
+            }
+            if k == 60 {
+                push_taps(3);
+            }
+            if k >= 420 {
+                // A stopped host goes on sending silence: the ring heads move, the bits do not.
+                let col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+                for _ in 0..7 {
+                    shared.push_history(&col);
+                }
+                let zero = vec![0.0f32; 1600];
+                shared.push_taps([&zero, &zero], [&zero, &zero]);
+            }
+            let (old_history, old_scales, old_popped, old_ag) = (p_history.clone(), p_scales, p_popped, p_ag);
+            let old_db = [p_spec[0].db.clone(), p_spec[1].db.clone()];
+            let old_meters = p_meters;
+            let old_history_ptr = e.history.as_ptr();
+            // The old tick, on the same inputs.
+            p_history = shared.read_history((HIST_RECT.2 - 4.0) as usize);
+            let targets = lane_targets(&p_history, &e.values);
+            settle_scales(&mut p_scales, &targets, dt);
+            p_popped = pops::is_open(&shared);
+            p_ag = shared.auto_gain_db();
+            for (c, tap) in p_taps.iter_mut().enumerate() {
+                shared.read_tap(c, tap);
+            }
+            let sr = shared.sample_rate();
+            let [a, b, c, d] = &p_taps;
+            p_spec[0].update(a, Some(b), sr, dt);
+            p_spec[1].update(c, Some(d), sr, dt);
+            let (pin, pout) = shared.take_peaks();
+            let fall = 24.0 * dt;
+            for c in 0..2 {
+                p_meters[0][c] = to_db(pin[c]).max(p_meters[0][c] - fall);
+                p_meters[1][c] = to_db(pout[c]).max(p_meters[1][c] - fall);
+            }
+            let want_dirty = !hist_bits(&old_history, &p_history)
+                || !flat_bits(&old_scales, &p_scales)
+                || old_popped != p_popped
+                || old_ag.to_bits() != p_ag.to_bits()
+                || !flat_bits(&old_db[0], &p_spec[0].db)
+                || !flat_bits(&old_db[1], &p_spec[1].db)
+                || old_meters.iter().flatten().zip(p_meters.iter().flatten()).any(|(x, y)| x.to_bits() != y.to_bits());
+            shared.peaks(pin, pout);
+            e.damage.clear();
+            e.tick(dt);
+            assert!(hist_bits(&e.history, &p_history), "history differs at {k}");
+            assert!(flat_bits(&e.hist_scale, &p_scales), "scales differ at {k}");
+            assert_eq!(e.popped, p_popped, "popped differs at {k}");
+            assert_eq!(e.auto_gain_db.to_bits(), p_ag.to_bits(), "auto gain differs at {k}");
+            assert!((0..4).all(|c| flat_bits(&e.taps[c], &p_taps[c])), "taps differ at {k}");
+            assert!(flat_bits(&e.mb_spec[0].db, &p_spec[0].db) && flat_bits(&e.mb_spec[1].db, &p_spec[1].db), "spectrum differs at {k}");
+            assert!(e.meters.iter().flatten().zip(p_meters.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()), "meters differ at {k}");
+            assert_eq!(e.damage.pending().is_none(), want_dirty, "damage at {k}: want {want_dirty}");
+            if !want_dirty {
+                assert_eq!(e.history.as_ptr(), old_history_ptr, "history copied at rest {k}");
+                rested += 1;
+                silent_same += usize::from(k >= 420);
+            }
+        }
+        assert!(rested > 10, "the test should reach rest, got {rested}");
+        assert!(silent_same > 5, "silence should be checked at rest, got {silent_same}");
+    }
+
+    #[test]
+    fn binding_a_new_shared_reads_its_history_and_taps() {
+        let (a, b) = (Arc::new(Shared::default()), Arc::new(Shared::default()));
+        let col = |v: f32| [[v, -v, 0.5 * v, -0.5 * v]; crate::shared::HIST_LANES];
+        let pre = |v: f32| -> Vec<f32> { (0..128).map(|i| v * (1.0 + i as f32 * 0.01)).collect() };
+        let post = |v: f32| -> Vec<f32> { (0..128).map(|i| -v * (1.0 + i as f32 * 0.01)).collect() };
+        for _ in 0..10 {
+            a.push_history(&col(0.25));
+            b.push_history(&col(0.75));
+        }
+        let (a_pre, a_post, b_pre, b_post) = (pre(0.2), post(0.2), pre(0.6), post(0.6));
+        a.push_taps([&a_pre, &a_pre], [&a_post, &a_post]);
+        b.push_taps([&b_pre, &b_pre], [&b_post, &b_post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(a.clone() as EditorState));
+        e.tick(dt);
+        e.bind(Some(b.clone() as EditorState));
+        e.tick(dt);
+        let want_hist = b.read_history(e.history.len());
+        assert!(
+            e.history.iter().zip(&want_hist).all(|(x, y)| x.iter().flatten().zip(y.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits())),
+            "history came from the old shared state"
+        );
+        let want_taps: [Vec<f32>; 4] = std::array::from_fn(|c| {
+            let mut tap = vec![0.0; MB_SPEC_SIZE];
+            b.read_tap(c, &mut tap);
+            tap
+        });
+        assert!(
+            (0..4).all(|c| e.taps[c].iter().zip(&want_taps[c]).all(|(x, y)| x.to_bits() == y.to_bits())),
+            "taps came from the old shared state"
+        );
+    }
+
+    #[test]
+    fn a_still_frame_at_another_scale_is_repainted_once() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+        }
+        let fresh = || {
+            let mut f = editor(4);
+            f.bind(Some(shared.clone() as EditorState));
+            f.tick(dt);
+            f.damage.add_all();
+            let _ = f.render(2.0);
+            f.render(2.0).pixels.to_vec()
+        };
+        let want = fresh();
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let _ = e.render(1.0);
+        let _ = e.render(2.0);
+        e.tick(dt);
+        assert!(e.damage().is_none_or(|d| !d.is_empty()), "a frame built at another scale must be repainted");
+        assert!(e.render(2.0).pixels == want.as_slice(), "the repaint differs from a fresh window's second render");
+    }
+
+    #[test]
+    fn page_stops_asking_when_rendered_in_turn_with_the_popout() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+        }
+        let mut pop = history::HistoryWindow::new(shared.clone());
+        pop.tick(dt);
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let _ = e.render(2.0);
+        let _ = pop.render(1.0);
+        let (mut frames, mut last) = (0, Vec::new());
+        for _ in 0..20 {
+            e.tick(dt);
+            pop.tick(dt);
+            if e.damage().is_none_or(|d| !d.is_empty()) {
+                frames += 1;
+                last = e.render(2.0).pixels.to_vec();
+            }
+            if pop.damage().is_none_or(|d| !d.is_empty()) {
+                let _ = pop.render(1.0);
+            }
+        }
+        assert!((1..=3).contains(&frames), "the page asked for {frames} frames");
+        let mut fresh = editor(4);
+        fresh.bind(Some(shared.clone() as EditorState));
+        fresh.tick(dt);
+        fresh.damage.add_all();
+        let _ = fresh.render(2.0);
+        let want = fresh.render(2.0).pixels.to_vec();
+        assert!(last == want, "the page's last picture is not right");
+    }
+
+    #[test]
+    fn page_frames_match_a_window_drawn_alone_while_history_moves() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = Arc::new(Shared::default());
+        feed(&shared, 700, 1.4);
+        let pre: Vec<f32> = (0..1600).map(|i| 0.2 * (i as f32 * 0.05).sin()).collect();
+        let post: Vec<f32> = pre.iter().map(|v| v.clamp(-0.1, 0.1)).collect();
+        shared.push_taps([&pre, &pre], [&post, &post]);
+        let dt = 1.0 / 30.0;
+        let mut e = editor(4);
+        e.bind(Some(shared.clone() as EditorState));
+        let mut alone = editor(4);
+        alone.bind(Some(shared.clone() as EditorState));
+        for _ in 0..300 {
+            e.tick(dt);
+            alone.tick(dt);
+        }
+        let mut pop = history::HistoryWindow::new(shared.clone());
+        pop.tick(dt);
+        openplugin::dri::goodlookindri::hardware::set_device_scale(1.0);
+        let _ = e.render(2.0);
+        let _ = alone.render(2.0);
+        let _ = pop.render(1.0);
+        for round in 0..20 {
+            for j in 0..7 {
+                let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
+                for (lane, c) in col.iter_mut().enumerate() {
+                    let a = (0.5 + 0.4 * ((round * 7 + j + 17 * lane) as f32 * 0.13).sin()).abs();
+                    let o = a.min(0.7);
+                    *c = [-a, a, -o, o];
+                }
+                shared.push_history(&col);
+            }
+            e.tick(dt);
+            alone.tick(dt);
+            pop.tick(dt);
+            assert!(e.damage().is_none_or(|d| !d.is_empty()), "the page must ask after new history in round {round}");
+            let got = e.render(2.0).pixels.to_vec();
+            let want = alone.render(2.0).pixels.to_vec();
+            assert!(got == want, "page picture in round {round} differs from the window drawn alone");
+            if pop.damage().is_none_or(|d| !d.is_empty()) {
+                let _ = pop.render(1.0);
+            }
+        }
+    }
+
+    #[test]
     fn meters_read_and_fall_as_specified() {
         for hz in [30.0f32, 60.0] {
             let shared = Arc::new(Shared::default());
@@ -1274,9 +1723,91 @@ mod tests {
         }
     }
 
+    /// A sequence of state changes: every cached-layer frame must equal a freshly made editor
+    /// in the same state, bit for bit.
+    #[test]
+    fn cached_layer_frames_match_a_fresh_editor() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[derive(Clone, Copy)]
+        enum Step {
+            Value(usize, f32),
+            Hover,
+            Press,
+            Release,
+            Focus,
+            Theme,
+            Bands(usize),
+            Crossover(f32),
+            Solo(usize),
+            Scale(f32),
+        }
+        fn point(e: &ClipEditor, p: usize) -> (f32, f32) {
+            let r = e.cells.iter().find(|c| c.param == p).expect("cell").rect;
+            (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+        }
+        fn apply(e: &mut ClipEditor, step: Step, scale: &mut f32) {
+            match step {
+                Step::Value(p, v) => e.param_changed(p, v),
+                Step::Hover => {
+                    let (x, y) = point(e, P_MIX);
+                    e.mouse_move(x, y);
+                }
+                Step::Press => {
+                    let (x, y) = point(e, P_INPUT);
+                    e.mouse_down(x, y, 1);
+                }
+                Step::Release => {
+                    let (x, y) = point(e, P_INPUT);
+                    e.mouse_up(x, y);
+                }
+                Step::Focus => {
+                    e.focus_changed(true);
+                    e.key_down(Key::Tab, Modifiers::NONE);
+                }
+                Step::Theme => {
+                    e.theme = e.theme.next();
+                    e.damage.add_all();
+                }
+                Step::Bands(n) => e.param_changed(P_BAND_COUNT, (n - 1) as f32),
+                Step::Crossover(hz) => e.param_changed(P_XOVER_BASE, hz),
+                Step::Solo(b) => e.param_changed(BANDS[b].solo, 1.0),
+                Step::Scale(s) => *scale = s,
+            }
+        }
+        let steps = [
+            Step::Value(P_MIX, 35.0),
+            Step::Hover,
+            Step::Press,
+            Step::Release,
+            Step::Focus,
+            Step::Theme,
+            Step::Bands(6),
+            Step::Crossover(600.0),
+            Step::Solo(1),
+            Step::Scale(2.0),
+            Step::Scale(1.0),
+            Step::Value(P_INPUT, 4.0),
+        ];
+        let mut e = editor(4);
+        let mut scale = 1.0f32;
+        let _ = e.render(scale);
+        for (i, &step) in steps.iter().enumerate() {
+            apply(&mut e, step, &mut scale);
+            let got = e.render(scale).pixels.to_vec();
+            let mut fresh = editor(4);
+            let mut fresh_scale = 1.0f32;
+            for &s in &steps[..=i] {
+                apply(&mut fresh, s, &mut fresh_scale);
+            }
+            let want = fresh.render(fresh_scale).pixels.to_vec();
+            assert!(got == want, "frame {i} differs from a freshly made editor");
+        }
+    }
+
     #[test]
     #[ignore]
     fn frame_cost() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (bands, open) in [(4usize, false), (4, true), (6, true)] {
             let shared = Arc::new(Shared::default());
             let mut e = editor(bands);
@@ -1310,6 +1841,7 @@ mod tests {
     #[test]
     #[ignore]
     fn heavy_clipping_history() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use openplugin::prelude::Plugin;
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
@@ -1371,6 +1903,7 @@ mod tests {
     #[test]
     #[ignore]
     fn screenshots() {
+        let _scale = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::var("SHOTS").unwrap_or_else(|_| format!("{}/qa/screenshots", env!("CARGO_MANIFEST_DIR")));
         std::fs::create_dir_all(&dir).expect("dir");
         let scale: f32 = std::env::var("SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);

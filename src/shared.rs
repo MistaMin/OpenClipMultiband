@@ -184,6 +184,18 @@ impl Shared {
         self.taps.head.store(head.wrapping_add(pre[0].len()), Ordering::Release);
     }
 
+    /// The same ring order as `push_taps`, for four constant channels.
+    pub(crate) fn push_taps_const(&self, vals: [f32; 4], n: usize) {
+        let head = self.taps.head.load(Relaxed);
+        let b = [&self.taps.buf[..TAP_LEN], &self.taps.buf[TAP_LEN..2 * TAP_LEN], &self.taps.buf[2 * TAP_LEN..3 * TAP_LEN], &self.taps.buf[3 * TAP_LEN..]];
+        let bits = vals.map(f32::to_bits);
+        for j in 0..n {
+            let i = (head + j) & (TAP_LEN - 1);
+            for c in 0..4 { b[c][i].store(bits[c], Relaxed); }
+        }
+        self.taps.head.store(head.wrapping_add(n), Ordering::Release);
+    }
+
     pub(crate) fn set_param(&self, index: usize, value: f32) {
         if let Some(p) = self.params.get(index) {
             p.set(value);
@@ -203,6 +215,11 @@ impl Shared {
             h.buf[base + i].store(v.to_bits(), Relaxed);
         }
         h.head.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// The ring write positions: history columns pushed, tap samples pushed.
+    pub fn ring_heads(&self) -> (usize, usize) {
+        (self.history.head.load(Ordering::Acquire), self.taps.head.load(Ordering::Acquire))
     }
 
     /// The last `n` columns (at most `HIST_COLS`), oldest first; fewer before that many exist.
@@ -269,5 +286,29 @@ impl Shared {
     pub fn sample_rate(&self) -> f32 {
         let r = self.rate.get();
         if r.is_nan() { 48_000.0 } else { r }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_taps_match_push_taps_across_wrap() {
+        let (a, b) = (Shared::default(), Shared::default());
+        for (head, n) in [(0usize, 512usize), (TAP_LEN - 7, 64), (TAP_LEN - 1, 1), (123, 600)] {
+            a.taps.head.store(head, Relaxed);
+            b.taps.head.store(head, Relaxed);
+            let (pre, post) = (vec![0.25f32; n], vec![-0.5f32; n]);
+            a.push_taps([&pre, &pre], [&post, &post]);
+            b.push_taps_const([0.25, 0.25, -0.5, -0.5], n);
+            assert_eq!(a.ring_heads(), b.ring_heads());
+            let (mut xa, mut xb) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+            for c in 0..4 {
+                a.read_tap(c, &mut xa);
+                b.read_tap(c, &mut xb);
+                assert_eq!(xa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), xb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "channel {c}");
+            }
+        }
     }
 }

@@ -45,12 +45,17 @@ pub trait Shaper: Send {
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         x
     }
+    /// Whether the last `pre` changed anything `curve` reads. `true` is always safe.
+    fn moved(&self) -> bool {
+        true
+    }
     /// The static curve with the current settings. Odd or not, monotone, slope within 0..=1.
     fn curve(&self, x: f64) -> Pt;
     /// Stage after the curve.
     fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
         y
     }
+    fn settled(&self) -> bool { false }
 }
 
 impl Shaper for Box<dyn Shaper> {
@@ -78,12 +83,16 @@ impl Shaper for Box<dyn Shaper> {
     fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
         (**self).pre(x)
     }
+    fn moved(&self) -> bool {
+        (**self).moved()
+    }
     fn curve(&self, x: f64) -> Pt {
         (**self).curve(x)
     }
     fn post(&mut self, y: [f64; 2]) -> [f64; 2] {
         (**self).post(y)
     }
+    fn settled(&self) -> bool { (**self).settled() }
 }
 
 /// Points of a drawn curve: output (0..=1 of the ceiling) at inputs `2 k / CURVE_POINTS` of the
@@ -133,11 +142,13 @@ pub struct Glide {
     target: [f64; 3],
     a: [f64; 3],
     fresh: bool,
+    /// What the last `tick` returned.
+    pub moved: bool,
 }
 
 impl Glide {
     pub fn new(start: [f64; 3]) -> Self {
-        Self { cur: start, target: start, a: [1.0; 3], fresh: true }
+        Self { cur: start, target: start, a: [1.0; 3], fresh: true, moved: true }
     }
     /// Glide times in ms for the three values.
     pub fn set_rate(&mut self, rate: f64, ms: [f64; 3]) {
@@ -155,6 +166,20 @@ impl Glide {
             self.fresh = false;
         }
     }
+    pub fn settled(&self) -> bool {
+        let mut cur = self.cur;
+        let mut moved = false;
+        for ((c, t), a) in cur.iter_mut().zip(self.target).zip(self.a) {
+            if *c != t {
+                *c += a * (t - *c);
+                if (t - *c).abs() < 1e-9 {
+                    *c = t;
+                }
+                moved = true;
+            }
+        }
+        (0..3).all(|i| cur[i].to_bits() == self.cur[i].to_bits()) && moved == self.moved
+    }
     /// Advances one sample; true while anything moved.
     pub fn tick(&mut self) -> bool {
         let mut moved = false;
@@ -167,6 +192,7 @@ impl Glide {
                 moved = true;
             }
         }
+        self.moved = moved;
         moved
     }
 }
@@ -193,6 +219,10 @@ pub const OS_LABELS: &[&str] = &["1x", "4x", "8x", "16x", "32x", "64x"];
 const OS_STAGES: [usize; 6] = [0, 2, 3, 4, 5, 6];
 const MAX_STAGES: usize = 6;
 const MAX_FACTOR: usize = 1 << MAX_STAGES;
+/// Host samples per pass through the oversampling filters.
+const TILE: usize = 32;
+/// Output samples computed side by side in one filter pass.
+const LANES: usize = 16;
 
 impl Aa {
     pub fn from_index(i: usize) -> Self {
@@ -210,51 +240,48 @@ const CLOSE: f64 = 1e-7;
 /// Coefficient of the residual method's first-order all-pass `(1/3 + z^-1) / (1 + z^-1 / 3)`.
 const AP: f64 = 1.0 / 3.0;
 
-/// A trailing moving sum with a fixed capacity and an active length; re-added from its buffer at
-/// every wrap so rounding left by loud values never outlives them.
-struct MovSum {
-    buf: Vec<f64>,
+/// Two cascaded trailing moving sums (triangular weights over `2 len - 1` samples) of four signals
+/// that always move together: left and right power, left and right covariance. Re-added from the
+/// buffer at every wrap so rounding left by loud values never outlives them.
+struct Tri {
+    buf: Vec<[[f64; 4]; 2]>,
     len: usize,
     pos: usize,
-    sum: f64,
+    sum: [[f64; 4]; 2],
 }
-
-impl MovSum {
-    fn new(cap: usize) -> Self {
-        Self { buf: vec![0.0; cap.max(1)], len: 1, pos: 0, sum: 0.0 }
-    }
-    fn restart(&mut self, len: usize) {
-        self.len = len.clamp(1, self.buf.len());
-        self.buf[..self.len].fill(0.0);
-        self.pos = 0;
-        self.sum = 0.0;
-    }
-    fn push(&mut self, v: f64) -> f64 {
-        self.sum += v - self.buf[self.pos];
-        self.buf[self.pos] = v;
-        self.pos += 1;
-        if self.pos >= self.len {
-            self.pos = 0;
-            self.sum = self.buf[..self.len].iter().sum();
-        }
-        self.sum
-    }
-}
-
-/// Two cascaded moving sums: triangular weights over `2 len - 1` samples.
-struct Tri(MovSum, MovSum);
 
 impl Tri {
     fn new(cap: usize) -> Self {
-        Self(MovSum::new(cap), MovSum::new(cap))
+        Self { buf: vec![[[0.0; 4]; 2]; cap.max(1)], len: 1, pos: 0, sum: [[0.0; 4]; 2] }
     }
     fn restart(&mut self, len: usize) {
-        self.0.restart(len);
-        self.1.restart(len);
+        self.len = len.clamp(1, self.buf.len());
+        self.buf[..self.len].fill([[0.0; 4]; 2]);
+        self.pos = 0;
+        self.sum = [[0.0; 4]; 2];
     }
-    fn push(&mut self, v: f64) -> f64 {
-        let s = self.0.push(v);
-        self.1.push(s)
+    #[inline(always)]
+    fn push(&mut self, mut v: [f64; 4]) -> [f64; 4] {
+        let at = self.pos;
+        self.pos = if at + 1 >= self.len { 0 } else { at + 1 };
+        for stage in 0..2 {
+            let (sum, old) = (&mut self.sum[stage], &mut self.buf[at][stage]);
+            for c in 0..4 {
+                sum[c] += v[c] - old[c];
+            }
+            old.copy_from_slice(&v);
+            if self.pos == 0 {
+                // From -0.0, as `Iterator::sum` starts.
+                *sum = [-0.0; 4];
+                for b in &self.buf[..self.len] {
+                    for c in 0..4 {
+                        sum[c] += b[stage][c];
+                    }
+                }
+            }
+            v = *sum;
+        }
+        v
     }
 }
 
@@ -268,18 +295,11 @@ struct AaChan {
     ap_y1: f64,
     /// Adaptive method's smoothed statistics: dx^2, dx df, d2^2, f' d2^2.
     s: [f64; 4],
-    p: Tri,
-    c: Tri,
 }
 
 impl AaChan {
-    fn new(cap: usize) -> Self {
-        Self { x1: 0.0, x2: 0.0, p1: Pt::default(), seg1: 0.0, ap_x1: 0.0, ap_y1: 0.0, s: [0.0; 4], p: Tri::new(cap), c: Tri::new(cap) }
-    }
-    fn restart(&mut self, len: usize) {
-        (self.x1, self.x2, self.p1, self.seg1, self.ap_x1, self.ap_y1, self.s) = (0.0, 0.0, Pt::default(), 0.0, 0.0, 0.0, [0.0; 4]);
-        self.p.restart(len);
-        self.c.restart(len);
+    fn new() -> Self {
+        Self { x1: 0.0, x2: 0.0, p1: Pt::default(), seg1: 0.0, ap_x1: 0.0, ap_y1: 0.0, s: [0.0; 4] }
     }
 
     /// What the method does to a straight-line curve (the dry twin): Hann-B1 is a one-sample
@@ -299,18 +319,20 @@ impl AaChan {
         ftz(y)
     }
 
-    /// One processing-rate sample through the method, with `curve` the current curve.
-    fn tick(&mut self, aa: Aa, x0: f64, curve: &dyn Fn(f64) -> Pt, alpha: f64) -> f64 {
+    /// One processing-rate sample through the method, with `curve` the current curve. `same` means
+    /// no setting `curve` reads has moved since the last tick, so the kept point is reused.
+    fn tick(&mut self, aa: Aa, x0: f64, curve: impl Fn(f64) -> Pt, alpha: f64, same: bool) -> f64 {
         let x0 = if x0.is_finite() { x0 } else { 0.0 };
         let p0 = curve(x0);
-        // The previous point is re-evaluated with the current settings, so a moving setting never
-        // subtracts an antiderivative from another curve.
+        // The previous point is kept only while the settings that made it are unchanged, so a moving
+        // setting never subtracts an antiderivative from another curve.
         let (x1, x2) = (self.x1, self.x2);
-        let p1 = if aa == Aa::None { self.p1 } else { curve(x1) };
+        let p1 = if same || aa == Aa::None { self.p1 } else { curve(x1) };
         let d = x0 - x1;
         let mean = || if d.abs() < CLOSE { curve(0.5 * (x0 + x1)).f } else { (p0.big_f - p1.big_f) / d };
         let y = match aa {
-            Aa::None => p0.f,
+            // Hann-B1 never comes here: it runs in `hann`, both channels at once.
+            Aa::None | Aa::HannB1 => p0.f,
             Aa::Adaptive => {
                 let m = mean();
                 let ap = AP * x0 + self.ap_x1 - AP * self.ap_y1;
@@ -326,19 +348,28 @@ impl AaChan {
                 let rho = 2.0 / 3.0 * (1.0 - 0.25 * sigma).max(0.0).sqrt();
                 m + (gs - rho * (gs - mm)) * (ap - 0.5 * (x0 + x1))
             }
-            Aa::HannB1 => {
-                let m = mean();
-                let pw = self.p.push(d * d);
-                let cw = self.c.push(d * (p0.f - p1.f));
-                let k = ((cw + EPS) / (pw + EPS)).clamp(0.0, 1.0);
-                let y = 0.5 * (m + self.seg1) - 0.25 * k * (x0 - 2.0 * x1 + x2);
-                self.seg1 = m;
-                y
-            }
         };
         (self.x2, self.x1, self.p1) = (self.x1, x0, p0);
         ftz(y)
     }
+}
+
+/// Hann-B1, both channels side by side: `AaChan::tick`'s steps, with the four windows in one pass.
+#[inline(always)]
+fn hann(ch: &mut [AaChan; 2], win: &mut Tri, x: [f64; 2], curve: impl Fn(f64) -> Pt, same: bool) -> [f64; 2] {
+    let x0 = x.map(|x| if x.is_finite() { x } else { 0.0 });
+    let (x1, x2) = ([ch[0].x1, ch[1].x1], [ch[0].x2, ch[1].x2]);
+    let p0 = x0.map(&curve);
+    let p1 = if same { [ch[0].p1, ch[1].p1] } else { x1.map(&curve) };
+    let d = [x0[0] - x1[0], x0[1] - x1[1]];
+    let m: [f64; 2] = std::array::from_fn(|c| if d[c].abs() < CLOSE { curve(0.5 * (x0[c] + x1[c])).f } else { (p0[c].big_f - p1[c].big_f) / d[c] });
+    let w = win.push([d[0] * d[0], d[1] * d[1], d[0] * (p0[0].f - p1[0].f), d[1] * (p0[1].f - p1[1].f)]);
+    std::array::from_fn(|c| {
+        let k = ((w[2 + c] + EPS) / (w[c] + EPS)).clamp(0.0, 1.0);
+        let y = 0.5 * (m[c] + ch[c].seg1) - 0.25 * k * (x0[c] - 2.0 * x1[c] + x2[c]);
+        (ch[c].seg1, ch[c].x2, ch[c].x1, ch[c].p1) = (m[c], x1[c], x0[c], p0[c]);
+        ftz(y)
+    })
 }
 
 // ------------------------------------------------------------------------------- oversampling
@@ -379,58 +410,90 @@ fn halfband(low_rate: f64, max_m: usize) -> Vec<f32> {
     g.into_iter().map(|v| v as f32).collect()
 }
 
+/// `LANES` neighbouring outputs of a FIR whose newest input for lane 0 is `x[at]`. Each lane adds its
+/// products in tap order from -0.0, as the one-output `Iterator::sum` did, so every bit is the same.
+#[inline(always)]
+fn fir(g: &[f32], x: &[f32], at: usize) -> [f32; LANES] {
+    let mut acc = [-0.0f32; LANES];
+    for (k, &g) in g.iter().enumerate() {
+        for (a, w) in acc.iter_mut().zip(&x[at - k..at - k + LANES]) {
+            *a += g * w;
+        }
+    }
+    acc
+}
+
+/// Keeps the newest `tail` samples of the `tail + n` in `x` (history, then the `n` just written) as history.
+fn keep(x: &mut [f32], tail: usize, n: usize) {
+    x.copy_within(n..n + tail, 0);
+}
+
 /// Polyphase half-band interpolator by 2. Delay `branch.len() - 1` high-rate samples.
 struct Up {
     g: Vec<f32>,
-    buf: Vec<f32>,
-    pos: usize,
+    /// History, then the input of the current call.
+    x: Vec<f32>,
 }
 
 impl Up {
-    fn new(branch: &[f32]) -> Self {
-        let l = branch.len();
-        Self { g: branch.iter().map(|v| 2.0 * v).collect(), buf: vec![0.0; 2 * l], pos: 0 }
+    /// For up to `max` input samples a call.
+    fn new(branch: &[f32], max: usize) -> Self {
+        Self { g: branch.iter().map(|v| 2.0 * v).collect(), x: vec![0.0; branch.len() + max + LANES] }
     }
     fn clear(&mut self) {
-        self.buf.fill(0.0);
+        self.x.fill(0.0);
     }
-    #[inline]
-    fn tick(&mut self, x: f32) -> (f32, f32) {
-        let l = self.g.len();
-        self.pos = if self.pos == 0 { l - 1 } else { self.pos - 1 };
-        self.buf[self.pos] = x;
-        self.buf[self.pos + l] = x;
-        let w = &self.buf[self.pos..self.pos + l];
-        (self.g.iter().zip(w).map(|(a, b)| a * b).sum(), w[l / 2 - 1])
+    /// `out` gets, per input, the filter's output and the delayed input, twice as many samples as `x`.
+    fn run(&mut self, x: &[f32], out: &mut [f32]) {
+        let (t, n) = (self.g.len() - 1, x.len());
+        self.x[t..t + n].copy_from_slice(x);
+        let mid = t + 1 - self.g.len() / 2;
+        for (j, out) in out[..2 * n].chunks_mut(2 * LANES).enumerate() {
+            let j = j * LANES;
+            let e = fir(&self.g, &self.x, t + j);
+            let o = &self.x[mid + j..mid + j + LANES];
+            for ((d, e), o) in out.as_chunks_mut::<2>().0.iter_mut().zip(e).zip(o) {
+                (d[0], d[1]) = (e, *o);
+            }
+        }
+        keep(&mut self.x, t, n);
     }
 }
 
 /// Polyphase half-band decimator by 2. Delay `branch.len() - 1` high-rate samples.
 struct Down {
     g: Vec<f32>,
+    /// History, then the even and odd inputs of the current call.
     even: Vec<f32>,
     odd: Vec<f32>,
-    pos: usize,
 }
 
 impl Down {
-    fn new(branch: &[f32]) -> Self {
-        let l = branch.len();
-        Self { g: branch.to_vec(), even: vec![0.0; 2 * l], odd: vec![0.0; 2 * l], pos: 0 }
+    /// For up to `max` output samples a call.
+    fn new(branch: &[f32], max: usize) -> Self {
+        let l = branch.len() + max + LANES;
+        Self { g: branch.to_vec(), even: vec![0.0; l], odd: vec![0.0; l] }
     }
     fn clear(&mut self) {
         self.even.fill(0.0);
         self.odd.fill(0.0);
     }
-    #[inline]
-    fn tick(&mut self, e: f32, o: f32) -> f32 {
-        let l = self.g.len();
-        self.pos = if self.pos == 0 { l - 1 } else { self.pos - 1 };
-        self.even[self.pos] = e;
-        self.even[self.pos + l] = e;
-        self.odd[self.pos] = o;
-        self.odd[self.pos + l] = o;
-        self.g.iter().zip(&self.even[self.pos..self.pos + l]).map(|(a, b)| a * b).sum::<f32>() + 0.5 * self.odd[self.pos + l / 2]
+    /// `x` holds (even, odd) input pairs; `out` gets one output per pair, half as many samples.
+    fn run(&mut self, x: &[f32], out: &mut [f32]) {
+        let (t, n) = (self.g.len() - 1, x.len() / 2);
+        for ((x, e), o) in x.as_chunks::<2>().0.iter().zip(&mut self.even[t..]).zip(&mut self.odd[t..]) {
+            (*e, *o) = (x[0], x[1]);
+        }
+        let mid = t - self.g.len() / 2;
+        for (j, out) in out[..n].chunks_mut(LANES).enumerate() {
+            let j = j * LANES;
+            let e = fir(&self.g, &self.even, t + j);
+            for ((d, e), o) in out.iter_mut().zip(e).zip(&self.odd[mid + j..mid + j + LANES]) {
+                *d = e + 0.5 * o;
+            }
+        }
+        keep(&mut self.even, t, n);
+        keep(&mut self.odd, t, n);
     }
 }
 
@@ -443,12 +506,17 @@ pub struct Shaped<S: Shaper> {
     twin: bool,
     /// A drawn curve in place of the shaper's own.
     drawn: Option<Drawn>,
+    /// The kept curve point may belong to other settings than the next frame's.
+    stale: bool,
     fs: f64,
     up: [Vec<Up>; 2],
     down: [Vec<Down>; 2],
+    /// Work space of `process`: one tile at the top rate, twice per channel.
+    tile: [Vec<f32>; 4],
     /// Delay of each stage's up (and of its down) filter, in that stage's samples.
     stage_delay: Vec<usize>,
     ach: [AaChan; 2],
+    win: Tri,
     /// Delay at the top rate that makes the total latency whole host samples.
     pad: [[f64; MAX_FACTOR]; 2],
     pad_len: usize,
@@ -465,11 +533,14 @@ impl<S: Shaper> Shaped<S> {
             stages: 0,
             twin: false,
             drawn: None,
+            stale: true,
             fs: 48_000.0,
             up: [Vec::new(), Vec::new()],
             down: [Vec::new(), Vec::new()],
+            tile: Default::default(),
             stage_delay: Vec::new(),
-            ach: [AaChan::new(1), AaChan::new(1)],
+            ach: [AaChan::new(), AaChan::new()],
+            win: Tri::new(1),
             pad: [[0.0; MAX_FACTOR]; 2],
             pad_len: 0,
             pad_pos: 0,
@@ -487,12 +558,12 @@ impl<S: Shaper> Shaped<S> {
     /// Applies the current method and factor: rates, windows, latency. Clears state.
     fn configure(&mut self) {
         let rate = self.rate();
+        self.stale = true;
         self.s.set_rate(rate);
         self.alpha = 1.0 - (-1.0 / (rate * 2e-3)).exp();
         let win = (rate * 2e-3).round() as usize;
-        for c in &mut self.ach {
-            c.restart(win);
-        }
+        self.ach = [AaChan::new(), AaChan::new()];
+        self.win.restart(win);
         for c in 0..2 {
             self.up[c].iter_mut().for_each(Up::clear);
             self.down[c].iter_mut().for_each(Down::clear);
@@ -518,13 +589,15 @@ impl<S: Shaper> Shaped<S> {
             self.pad_pos = (self.pad_pos + 1) % MAX_FACTOR;
         }
         let u = self.s.pre(x);
-        let (aa, alpha, drawn) = (self.aa, self.alpha, self.drawn);
+        let same = !std::mem::replace(&mut self.stale, false) && !self.s.moved();
+        let (aa, alpha, drawn) = (self.aa, self.alpha, &self.drawn);
         if self.twin {
+            self.stale = true;
             let y = [self.ach[0].linear(aa, u[0]), self.ach[1].linear(aa, u[1])];
             return self.s.post(y);
         }
         let s = &self.s;
-        let curve = |v: f64| match &drawn {
+        let curve = |v: f64| match drawn {
             Some(d) => {
                 let c = s.ceiling();
                 let p = d.at(v / c);
@@ -532,8 +605,80 @@ impl<S: Shaper> Shaped<S> {
             }
             None => s.curve(v),
         };
-        let y = [self.ach[0].tick(aa, u[0], &curve, alpha), self.ach[1].tick(aa, u[1], &curve, alpha)];
+        if aa == Aa::HannB1 {
+            let y = hann(&mut self.ach, &mut self.win, u, curve, same);
+            return self.s.post(y);
+        }
+        let y = [self.ach[0].tick(aa, u[0], curve, alpha, same), self.ach[1].tick(aa, u[1], curve, alpha, same)];
         self.s.post(y)
+    }
+}
+
+fn uniform32(x: &[f32]) -> bool {
+    x.first().is_none_or(|f| x.iter().all(|v| v.to_bits() == f.to_bits()))
+}
+
+fn periodic32(x: &[f32], period: usize) -> bool {
+    x.iter().enumerate().all(|(i, v)| v.to_bits() == x[i % period].to_bits())
+}
+fn periodic64(x: &[f64], period: usize) -> bool {
+    x.iter().enumerate().all(|(i, v)| v.to_bits() == x[i % period].to_bits())
+}
+
+impl<S: Shaper> Shaped<S> {
+    fn curve_at(&self, v: f64) -> Pt {
+        match &self.drawn {
+            Some(d) => {
+                let c = self.s.ceiling();
+                let p = d.at(v / c);
+                Pt { f: c * p.f, big_f: c * c * p.big_f, df: p.df }
+            }
+            None => self.s.curve(v),
+        }
+    }
+
+    pub fn settled_inner(&self) -> bool {
+        if self.stale != self.twin || !self.s.settled() { return false; }
+        let zero = |b: u64| b == 0 || b == 0x8000_0000_0000_0000;
+        let zero_pt = |p: Pt| p.f.to_bits() == 0 && p.big_f.to_bits() == 0 && p.df.to_bits() == 0;
+        self.ach.iter().all(|ch| {
+            let x1 = ch.x1.to_bits();
+            if !zero(x1) || !zero(ch.x2.to_bits()) || !zero(ch.ap_x1.to_bits()) || ch.ap_y1.to_bits() != 0 || ch.s.iter().any(|v| v.to_bits() != 0) {
+                return false;
+            }
+            if self.twin {
+                return ch.seg1.to_bits() == 0 && zero_pt(ch.p1);
+            }
+            let p0 = self.curve_at(f64::from_bits(x1));
+            if (ch.p1.f.to_bits(), ch.p1.big_f.to_bits(), ch.p1.df.to_bits()) != (p0.f.to_bits(), p0.big_f.to_bits(), p0.df.to_bits()) { return false; }
+            if self.aa == Aa::HannB1 { ch.seg1.to_bits() == p0.f.to_bits() } else { ch.seg1.to_bits() == 0 }
+        })
+    }
+
+    pub fn rings_settled_inner(&self) -> bool {
+        if !self.twin && self.aa == Aa::HannB1 && self.win.len > 0
+            && (self.win.buf[..self.win.len].iter().any(|st| st.iter().flatten().any(|v| v.to_bits() != 0))
+                || self.win.sum.iter().flatten().any(|v| v.to_bits() != 0))
+        { return false; }
+        // The whole state repeats after one base sample: stage s holds 1 << s top-rate samples.
+        // Only the history before the input scratch is state; the scratch tail is overwritten before it is read.
+        if !self.up.iter().all(|up| up.iter().take(self.stages).enumerate().all(|(s, u)| {
+            let t = u.g.len() - 1;
+            periodic32(&u.x[..t], 1 << s)
+        })) { return false; }
+        if !self.down.iter().all(|dn| dn.iter().take(self.stages).all(|d| {
+            let t = d.g.len() - 1;
+            uniform32(&d.even[..t]) && uniform32(&d.odd[..t])
+        })) { return false; }
+        self.pad_len == 0 || self.pad.iter().all(|row| periodic64(row, 1 << self.stages))
+    }
+
+    pub fn advance_zero_inner(&mut self, frames: usize) {
+        // pad_pos is a plain delay of zeros: its position is invisible, so it stays.
+        let top = 1usize << self.stages;
+        if !self.twin && self.aa == Aa::HannB1 && self.win.len > 0 {
+            self.win.pos = (self.win.pos + frames.wrapping_mul(top)) % self.win.len;
+        }
     }
 }
 
@@ -546,11 +691,12 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
         self.fs = if sample_rate.is_finite() && sample_rate >= 8_000.0 { sample_rate as f64 } else { 48_000.0 };
         let branches: Vec<Vec<f32>> = (1..=MAX_STAGES).map(|s| halfband(self.fs * (1u64 << (s - 1)) as f64, if s == 1 { 47 } else { 31 })).collect();
         self.stage_delay = branches.iter().map(|b| b.len() - 1).collect();
-        self.up = std::array::from_fn(|_| branches.iter().map(|b| Up::new(b)).collect());
-        self.down = std::array::from_fn(|_| branches.iter().map(|b| Down::new(b)).collect());
+        self.up = std::array::from_fn(|_| branches.iter().enumerate().map(|(s, b)| Up::new(b, TILE << s)).collect());
+        self.down = std::array::from_fn(|_| branches.iter().enumerate().map(|(s, b)| Down::new(b, TILE << s)).collect());
+        self.tile = std::array::from_fn(|_| vec![0.0; TILE * MAX_FACTOR]);
         let max_rate = self.fs * MAX_FACTOR as f64;
         let cap = (max_rate * 2e-3).round() as usize + 1;
-        self.ach = [AaChan::new(cap), AaChan::new(cap)];
+        self.win = Tri::new(cap);
         self.s.alloc(max_rate);
         self.configure();
     }
@@ -562,6 +708,7 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn set(&mut self, ceiling: f32, shape: f32, character: f32) {
         // A drawn curve takes Shape and Character out of play: the stages run at their usual settings.
         let [shape, character] = if self.drawn.is_some() { self.s.recommended() } else { [shape as f64, character as f64] };
+        self.stale = true;
         self.s.set(ceiling as f64, shape, character);
     }
 
@@ -575,11 +722,16 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
 
     fn set_twin(&mut self, on: bool) {
         self.twin = on;
+        self.stale = true;
     }
 
     fn set_custom(&mut self, points: Option<&[f32]>) {
+        self.stale = true;
         self.drawn = points.map(Drawn::new);
     }
+    fn settled(&self) -> bool { self.settled_inner() }
+    fn rings_settled(&self) -> bool { self.rings_settled_inner() }
+    fn advance_zero(&mut self, frames: usize) { self.advance_zero_inner(frames) }
 
     fn latency(&self) -> usize {
         self.lat
@@ -588,22 +740,16 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         let st = self.stages;
-        let mut a = [[0.0f32; MAX_FACTOR]; 2];
-        let mut b = [[0.0f32; MAX_FACTOR]; 2];
-        for i in 0..n {
-            if st == 0 {
-                let y = self.frame([left[i] as f64, right[i] as f64]);
-                (left[i], right[i]) = (y[0] as f32, y[1] as f32);
-                continue;
-            }
-            (a[0][0], a[1][0]) = (left[i], right[i]);
-            let mut len = 1;
+        let mut tile = std::mem::take(&mut self.tile);
+        let [a0, a1, b0, b1] = &mut tile;
+        let (mut a, mut b) = ([&mut a0[..], &mut a1[..]], [&mut b0[..], &mut b1[..]]);
+        for (left, right) in left[..n].chunks_mut(TILE).zip(right[..n].chunks_mut(TILE)) {
+            let mut len = left.len();
+            a[0][..len].copy_from_slice(left);
+            a[1][..len].copy_from_slice(right);
             for s in 0..st {
                 for c in 0..2 {
-                    for j in 0..len {
-                        let (e, o) = self.up[c][s].tick(a[c][j]);
-                        (b[c][2 * j], b[c][2 * j + 1]) = (e, o);
-                    }
+                    self.up[c][s].run(&a[c][..len], b[c]);
                 }
                 std::mem::swap(&mut a, &mut b);
                 len *= 2;
@@ -614,16 +760,16 @@ impl<S: Shaper> ClipEngine for Shaped<S> {
                 (*x0, *x1) = (y[0] as f32, y[1] as f32);
             }
             for s in (0..st).rev() {
-                len /= 2;
                 for c in 0..2 {
-                    for j in 0..len {
-                        b[c][j] = self.down[c][s].tick(a[c][2 * j], a[c][2 * j + 1]);
-                    }
+                    self.down[c][s].run(&a[c][..len], b[c]);
                 }
                 std::mem::swap(&mut a, &mut b);
+                len /= 2;
             }
-            (left[i], right[i]) = (a[0][0], a[1][0]);
+            left.copy_from_slice(&a[0][..len]);
+            right.copy_from_slice(&a[1][..len]);
         }
+        self.tile = tile;
     }
 }
 
@@ -653,6 +799,9 @@ mod tests {
             } else {
                 Pt { f: c.copysign(x), big_f: c * x.abs() - 0.5 * c * c, df: 0.0 }
             }
+        }
+        fn settled(&self) -> bool {
+            true
         }
     }
 
@@ -753,4 +902,219 @@ mod tests {
         assert!(b1 < naive - 6.0 && ad < naive - 3.0, "naive {naive} b1 {b1} adaptive {ad}");
         assert!(os4 < naive - 15.0 && os16 < os4 - 3.0 && b1_16 < os16 + 3.0, "os4 {os4} os16 {os16} b1x16 {b1_16}");
     }
+
+    /// A gliding curve whose kept-point cache can be turned off, to compare both paths.
+    struct Latch {
+        g: Glide,
+        cache: bool,
+    }
+    impl Shaper for Latch {
+        fn name(&self) -> &'static str {
+            "Latch"
+        }
+        fn set_rate(&mut self, rate: f64) {
+            self.g.set_rate(rate, [5.0; 3]);
+        }
+        fn set(&mut self, c: f64, s: f64, ch: f64) {
+            self.g.set(c, s, ch);
+        }
+        fn ceiling(&self) -> f64 {
+            self.g.cur[0]
+        }
+        fn pre(&mut self, x: [f64; 2]) -> [f64; 2] {
+            self.g.tick();
+            x
+        }
+        fn moved(&self) -> bool {
+            !self.cache || self.g.moved
+        }
+        fn curve(&self, x: f64) -> Pt {
+            let [c, shape, _] = self.g.cur;
+            let k = 1.0 + 2.0 * shape;
+            let z = k * x / c;
+            let t = z.tanh();
+            let big = c * c / k * (z.abs() + (-2.0 * z.abs()).exp().ln_1p() - std::f64::consts::LN_2);
+            Pt { f: c * t, big_f: big, df: k * (1.0 - t * t) }
+        }
+    }
+
+    #[test]
+    fn kept_curve_point_matches_recomputing_it_every_sample() {
+        let x: Vec<f32> = (0..1024).map(|i| 0.9 * (i as f32 * 0.031).sin() + 0.4 * (i as f32 * 0.7).sin()).collect();
+        let pts: Vec<f32> = (1..=CURVE_POINTS).map(|k| ((k as f32) * 0.11).sin().abs()).collect();
+        fn run(cache: bool, aa: usize, os: usize, x: &[f32], pts: &[f32]) -> Vec<u32> {
+            let mut e = Shaped::new(Latch { g: Glide::new([1.0, 0.5, 0.5]), cache });
+            e.prepare(48_000.0, 512);
+            e.set_quality(aa, os);
+            let mut out = Vec::new();
+            for (i, chunk) in x.chunks(64).enumerate() {
+                let (mut l, mut r) = (chunk.to_vec(), chunk.to_vec());
+                match i {
+                    2 => e.set(0.7, 0.9, 0.2),
+                    4 => e.set_custom(Some(pts)),
+                    6 => {
+                        e.set(0.5, 0.3, 0.8);
+                        e.set_twin(true);
+                    }
+                    7 => e.set_twin(false),
+                    8 => {
+                        e.set_custom(None);
+                        e.reset();
+                    }
+                    10 => e.set_quality(1, 1),
+                    11 => e.set_quality(1, 1),
+                    12 => e.prepare(44_100.0, 512),
+                    14 => e.set(0.6, 0.4, 0.1),
+                    _ => {}
+                }
+                e.process(&mut l, &mut r);
+                out.extend(l.iter().map(|v| v.to_bits()));
+            }
+            out
+        }
+        for (aa, os) in [(0, 0), (1, 0), (2, 0), (0, 2)] {
+            assert_eq!(run(true, aa, os, &x, &pts), run(false, aa, os, &x, &pts), "{aa} {os}");
+        }
+    }
+
+    #[test]
+    fn fir_lanes_add_their_products_like_the_plain_sum() {
+        let g: Vec<f32> = (0..9).map(|k| (k as f32 * 0.37).cos()).collect();
+        let x: Vec<f32> = (0..40).map(|i| (i as f32 * 0.71).sin() * 3.0 - 0.4).collect();
+        let at = 20;
+        for (l, lane) in fir(&g, &x, at).into_iter().enumerate() {
+            let plain: f32 = g.iter().enumerate().map(|(k, g)| g * x[at + l - k]).sum();
+            assert_eq!(lane.to_bits(), plain.to_bits(), "lane {l}");
+        }
+    }
+
+    #[test]
+    fn any_block_split_gives_the_one_sample_bits() {
+        let x: Vec<f32> = (0..700).map(|i| 1.5 * (i as f32 * 0.05).sin() + 0.2 * (i as f32 * 1.7).cos()).collect();
+        let run = |os: usize, blocks: &[usize]| {
+            let mut e = make();
+            e.prepare(48_000.0, 512);
+            e.set_quality(0, os);
+            e.set(0.8, 0.5, 0.5);
+            let (mut l, mut r) = (x.clone(), x.clone());
+            let mut at = 0;
+            for &n in blocks {
+                e.process(&mut l[at..at + n], &mut r[at..at + n]);
+                at += n;
+            }
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            (bits(&l), bits(&r))
+        };
+        let ones = vec![1usize; 700];
+        let split: [usize; 12] = [0, 1, 31, 33, 32, 7, 64, 100, 0, 5, 300, 127];
+        for (os, label) in OS_LABELS.iter().enumerate() {
+            assert!(run(os, &split) == run(os, &ones), "{label}");
+        }
+    }
+
+    /// One lane of the old per-signal moving sum.
+    struct PlainMovSum {
+        buf: Vec<f64>,
+        len: usize,
+        pos: usize,
+        sum: f64,
+    }
+    impl PlainMovSum {
+        fn new(cap: usize) -> Self {
+            Self { buf: vec![0.0; cap.max(1)], len: 1, pos: 0, sum: 0.0 }
+        }
+        fn restart(&mut self, len: usize) {
+            self.len = len.clamp(1, self.buf.len());
+            self.buf[..self.len].fill(0.0);
+            self.pos = 0;
+            self.sum = 0.0;
+        }
+        fn push(&mut self, v: f64) -> f64 {
+            self.sum += v - self.buf[self.pos];
+            self.buf[self.pos] = v;
+            self.pos += 1;
+            if self.pos >= self.len {
+                self.pos = 0;
+                self.sum = self.buf[..self.len].iter().sum();
+            }
+            self.sum
+        }
+    }
+
+    #[test]
+    fn combined_windows_match_four_plain_ones_bit_for_bit() {
+        let vals = [0.0, -0.0, 1.0, -1.0, 0.1, 1e-300, 1e300, -1e300, 3.5];
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 0.5
+        };
+        for len in [1usize, 2, 3, 7, 16, 96, 193] {
+            let mut tri = Tri::new(193);
+            let mut plain: [(PlainMovSum, PlainMovSum); 4] = std::array::from_fn(|_| (PlainMovSum::new(193), PlainMovSum::new(193)));
+            tri.restart(len);
+            for (p0, p1) in &mut plain {
+                p0.restart(len);
+                p1.restart(len);
+            }
+            for i in 0..len * 5 + 7 {
+                let v: [f64; 4] = std::array::from_fn(|c| if i % 13 == c { vals[(i + c) % vals.len()] } else { next() });
+                let got = tri.push(v);
+                for (c, ((p0, p1), got)) in plain.iter_mut().zip(got).enumerate() {
+                    let want = p1.push(p0.push(v[c]));
+                    assert_eq!(got.to_bits(), want.to_bits(), "len {len} step {i} lane {c}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn settled_and_rings_reject_every_changed_state_bit() {
+        let mut e = Shaped::new(Hard { c: 1.0 });
+        e.prepare(48_000.0, 512);
+        e.set_quality(0, 2);
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        e.process(&mut l, &mut r);
+        assert!(e.settled_inner() && e.rings_settled_inner());
+        macro_rules! flip64 {
+            ($f:expr) => {{
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f64::from_bits($f.to_bits() ^ (1u64 << 60));
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        macro_rules! flip32 {
+            ($f:expr) => {{
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(!(e.settled_inner() && e.rings_settled_inner()), "{}", stringify!($f));
+                $f = f32::from_bits($f.to_bits() ^ 1);
+                assert!(e.settled_inner() && e.rings_settled_inner());
+            }};
+        }
+        flip64!(e.ach[0].x1);
+        flip64!(e.ach[0].x2);
+        flip64!(e.ach[0].p1.f);
+        flip64!(e.ach[0].p1.big_f);
+        flip64!(e.ach[0].p1.df);
+        flip64!(e.ach[0].seg1);
+        flip64!(e.ach[0].ap_x1);
+        flip64!(e.ach[0].ap_y1);
+        flip64!(e.ach[0].s[0]);
+        flip64!(e.win.buf[0][0][0]);
+        flip64!(e.win.sum[0][0]);
+        flip32!(e.up[0][0].x[0]);
+        flip32!(e.up[0][1].x[0]);
+        flip32!(e.down[0][0].even[0]);
+        flip32!(e.down[0][0].odd[0]);
+        flip32!(e.down[0][1].even[0]);
+        flip32!(e.down[0][1].odd[0]);
+        if e.pad_len > 0 {
+            flip64!(e.pad[0][0]);
+        }
+        e.stale = !e.stale;
+        assert!(!e.settled_inner());
+        e.stale = !e.stale;
+        assert!(e.settled_inner());
+    }
+
 }

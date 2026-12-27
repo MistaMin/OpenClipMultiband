@@ -128,6 +128,167 @@ impl Delay {
         self.pos = (self.pos + 1) % n;
         y
     }
+
+    /// True when every ring element equals the first; its position is invisible when uniform.
+    pub fn uniform(&self) -> bool {
+        self.buf.first().is_none_or(|f| self.buf.iter().all(|v| v.to_bits() == f.to_bits()))
+    }
+
+    /// Block version of `push`: processes a block of samples.
+    pub fn run(&mut self, x: &mut [f32], d: usize) {
+        let n = self.buf.len();
+        if d == 0 || n == 0 {
+            return;
+        }
+        let d = d.min(n - 1);
+        if d == 0 {
+            // n == 1: push writes each sample to the only slot and returns it.
+            if let Some(&last) = x.last() {
+                self.buf[0] = last;
+            }
+            return;
+        }
+        let mut at = 0;
+        let mut w = self.pos;
+        let mut r = (w + n - d) % n;
+        let mut tmp = [0.0f32; 64];
+        while at < x.len() {
+            let k = (x.len() - at).min(d).min(64).min(n - w).min(n - r);
+            tmp[..k].copy_from_slice(&self.buf[r..r + k]);
+            self.buf[w..w + k].copy_from_slice(&x[at..at + k]);
+            x[at..at + k].copy_from_slice(&tmp[..k]);
+            at += k;
+            w += k;
+            if w == n {
+                w = 0;
+            }
+            r += k;
+            if r == n {
+                r = 0;
+            }
+        }
+        self.pos = w;
+    }
+}
+
+/// Returns true if a further smoother step would not change any bit of `cur`.
+#[inline]
+pub fn steady(cur: f32, target: f32, smooth: f32) -> bool {
+    (cur + (target - cur) * smooth).to_bits() == cur.to_bits()
+}
+
+/// Block peak detection with 16 lanes. Returns the maximum absolute value.
+/// `max` ignores NaN and does not depend on the order; zero is +0.0 as before.
+#[inline]
+pub fn peak(x: &[f32]) -> f32 {
+    let (chunks, rest) = x.as_chunks::<16>();
+    let mut lanes = [0.0f32; 16];
+    for c in chunks {
+        for (a, v) in lanes.iter_mut().zip(c) {
+            *a = a.max(v.abs());
+        }
+    }
+    lanes.iter().chain(rest).fold(0.0, |m, v| m.max(v.abs()))
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    fn plain_peak(x: &[f32]) -> f32 {
+        let mut m = 0.0f32;
+        for &v in x {
+            m = m.max(v.abs());
+        }
+        m
+    }
+
+    #[test]
+    fn delay_run_matches_push() {
+        let blocks = [0usize, 1, 7, 64, 512, 1, 7, 64, 0, 512, 3];
+        let total: usize = blocks.iter().sum();
+        let data: Vec<f32> = (0..total)
+            .map(|i| if i % 13 == 0 { -0.0 } else { ((i * 37) % 101) as f32 / 50.0 - 1.0 })
+            .collect();
+        for alloc in [63usize, 64, 127] {
+            let ring = alloc + 1;
+            for d in [0usize, 1, 32, 63, ring / 2, ring - 1, ring, ring + 37] {
+                let mut a = Delay::default();
+                let mut b = Delay::default();
+                a.alloc(alloc);
+                b.alloc(alloc);
+                let mut at = 0;
+                for &len in &blocks {
+                    let mut xa = data[at..at + len].to_vec();
+                    let mut xb = xa.clone();
+                    for v in &mut xa {
+                        *v = a.push(*v, d);
+                    }
+                    b.run(&mut xb, d);
+                    for (i, (a, b)) in xa.iter().zip(&xb).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "alloc {alloc} d {d} block {len} at {at} sample {i}"
+                        );
+                    }
+                    at += len;
+                }
+                assert_eq!(a.pos, b.pos, "alloc {alloc} d {d} pos");
+                for (i, (x, y)) in a.buf.iter().zip(&b.buf).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "alloc {alloc} d {d} buf {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_rejects_one_changed_bit() {
+        let mut d = Delay::default();
+        d.alloc(64);
+        assert!(d.uniform());
+        d.buf[0] = f32::from_bits(1);
+        assert!(!d.uniform());
+    }
+
+    #[test]
+    fn steady_matches_smoother() {
+        assert!(steady(1.0, 1.0, 0.5));
+        assert!(steady(1.0, 2.0, 0.0));
+        assert!(!steady(1.0, 2.0, 0.5));
+        // A nonzero step that rounds away must count as steady.
+        assert!(steady(1.0, 1.0 + f32::EPSILON, 0.5));
+        let smooth = 1.0f32 - (-1.0f32 / (0.005f32 * 48_000.0f32)).exp();
+        let (mut cur, target) = (0.0f32, 1.0f32);
+        let mut steps = 0;
+        while !steady(cur, target, smooth) {
+            cur += (target - cur) * smooth;
+            steps += 1;
+            assert!(steps < 1_000_000, "glide did not stop");
+        }
+        assert_eq!((cur + (target - cur) * smooth).to_bits(), cur.to_bits());
+        assert!(steps > 100);
+    }
+
+    #[test]
+    fn peak_matches_per_sample_bits() {
+        let mut x: Vec<f32> = (0..200).map(|i| (i as f32 * 0.37).sin() * (1.0 + (i % 7) as f32)).collect();
+        x[0] = -0.0;
+        x[15] = -0.0;
+        x[16] = 0.0;
+        x[17] = f32::NAN;
+        x[31] = f32::NAN;
+        x[63] = f32::NEG_INFINITY;
+        assert_eq!(plain_peak(&x).to_bits(), peak(&x).to_bits());
+        for len in 0..=40 {
+            let x: Vec<f32> = (0..len)
+                .map(|i| if i % 3 == 0 { f32::NAN } else { (i as f32 - 10.0) * 0.25 })
+                .collect();
+            assert_eq!(plain_peak(&x).to_bits(), peak(&x).to_bits(), "len {len}");
+        }
+        assert_eq!(peak(&[-0.0f32; 20]).to_bits(), 0.0f32.to_bits());
+        assert_eq!(peak(&[f32::NAN; 17]).to_bits(), plain_peak(&[f32::NAN; 17]).to_bits());
+    }
 }
 
 pub struct Clipper {
@@ -286,10 +447,8 @@ impl Clipper {
         }
         if pad > 0 {
             let [pl, pr] = &mut self.pads[e];
-            for i in 0..l.len() {
-                l[i] = pl.push(l[i], pad);
-                r[i] = pr.push(r[i], pad);
-            }
+            pl.run(l, pad);
+            pr.run(r, pad);
         }
     }
 
@@ -299,6 +458,31 @@ impl Clipper {
             d.buf.fill(0.0);
         }
     }
+
+    pub fn settled(&self) -> bool {
+        if self.prev.is_some() || self.active != self.wanted() || self.applied != self.effective() || self.dip != 1.0
+            || (0..3).any(|k| (self.set_to[k] - self.set_now[k]).abs() > 1e-5)
+            || !steady(self.drive, self.drive_target, self.smooth)
+        { return false; }
+        if !self.engines[self.active].settled() { return false; }
+        self.view[0].to_bits() == 0x8000_0000 && self.view[1].to_bits() == 0x8000_0000
+            && self.view[2].to_bits() == (-200.0f32).to_bits() && self.view[3].to_bits() == (-200.0f32).to_bits()
+            && self.meters.reduction_db.to_bits() == 0
+            && self.meters.band_reduction_db.iter().all(|v| v.to_bits() == 0)
+    }
+
+    pub fn rings_settled(&self) -> bool {
+        let e = self.active;
+        if !self.engines[e].rings_settled() { return false; }
+        let pad = self.pad_to().saturating_sub(self.lat[e]);
+        pad == 0 || self.pads[e].iter().all(|d| d.uniform())
+    }
+
+    pub fn advance_zero(&mut self, frames: usize) {
+        let e = self.active;
+        self.engines[e].advance_zero(frames);
+    }
+
 }
 
 impl Module for Clipper {
@@ -374,12 +558,25 @@ impl Module for Clipper {
             self.apply_quality();
         }
         let mut pin = [0.0f32; 2];
-        for i in 0..n {
-            self.drive += (self.drive_target - self.drive) * self.smooth;
-            left[i] *= self.drive;
-            right[i] *= self.drive;
-            pin[0] = pin[0].max(left[i].abs());
-            pin[1] = pin[1].max(right[i].abs());
+        // Drive smoothing: use steady to run in blocks when the gain is constant
+        if steady(self.drive, self.drive_target, self.smooth) {
+            // Gain is steady: apply constant gain and compute peak in one pass
+            let gain = self.drive;
+            for i in 0..n {
+                left[i] *= gain;
+                right[i] *= gain;
+            }
+            pin[0] = peak(left);
+            pin[1] = peak(right);
+        } else {
+            // Gain is gliding: per-sample smoothing and peak
+            for i in 0..n {
+                self.drive += (self.drive_target - self.drive) * self.smooth;
+                left[i] *= self.drive;
+                right[i] *= self.drive;
+                pin[0] = pin[0].max(left[i].abs());
+                pin[1] = pin[1].max(right[i].abs());
+            }
         }
 
         let want = self.wanted();
@@ -427,11 +624,8 @@ impl Module for Clipper {
             }
         }
 
-        let mut pout = [0.0f32; 2];
-        for i in 0..n {
-            pout[0] = pout[0].max(left[i].abs());
-            pout[1] = pout[1].max(right[i].abs());
-        }
+        // Output peak detection using block peak
+        let pout = [peak(left), peak(right)];
         let db = |v: f32| if v > 1e-9 { 20.0 * v.log10() } else { -200.0 };
         let red = |c: usize| if pin[c] > 1e-6 { (db(pin[c]) - db(pout[c])).max(0.0) } else { 0.0 };
         let (rl, rr) = (red(0), red(1));
@@ -648,4 +842,34 @@ mod tests {
             assert!(l.iter().all(|v| v.is_finite() && v.abs() <= 2.0));
         }
     }
+    #[test]
+    fn settled_and_rings_reject_every_changed_state_bit() {
+        let mut c = with_engine("Honey");
+        c.prepare(48_000.0, 512);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        c.process(&mut l, &mut r);
+        assert!(c.settled() && c.rings_settled());
+        macro_rules! flip {
+            ($f:expr, $bit:expr) => {{
+                $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+                assert!(!(c.settled() && c.rings_settled()), "{}", stringify!($f));
+                $f = f32::from_bits($f.to_bits() ^ (1u32 << $bit));
+                assert!(c.settled() && c.rings_settled());
+            }};
+        }
+        if c.pad_to() > c.lat[c.active] {
+            flip!(c.pads[c.active][0].buf[0], 0);
+        }
+        flip!(c.view[0], 0);
+        flip!(c.meters.reduction_db, 0);
+        flip!(c.drive, 20);
+        flip!(c.drive_target, 20);
+        flip!(c.set_to[0], 20);
+        flip!(c.dip, 20);
+        c.prev = Some(c.active);
+        assert!(!c.settled());
+        c.prev = None;
+        assert!(c.settled());
+    }
+
 }
