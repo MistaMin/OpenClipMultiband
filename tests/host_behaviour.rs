@@ -122,3 +122,64 @@ fn rates_below_8_khz_are_refused() {
     assert!(!p.accepts_sample_rate(4_000.0));
     assert!(p.accepts_sample_rate(8_000.0) && p.accepts_sample_rate(192_000.0));
 }
+
+/// One pass of quiet tone, in blocks of 512.
+fn quiet_pass(plugin: &mut OpenClipMultiband) -> Vec<f32> {
+    let mut out = Vec::new();
+    for b in 0..20 {
+        let tone: Vec<f32> = (0..512).map(|i| 0.02 * ((b * 512 + i) as f32 * 0.05).sin()).collect();
+        let mut buffers = vec![tone.clone(), tone];
+        run(plugin, &mut buffers, 512);
+        out.append(&mut buffers[0]);
+    }
+    out
+}
+
+fn auto_gain_12_db_too_loud() -> OpenClipMultiband {
+    let mut plugin = OpenClipMultiband::default();
+    plugin.set_param("autoGain", 1.0);
+    plugin.set_param("output", 12.0);
+    plugin.prepare(48000.0, 512, 2);
+    plugin
+}
+
+/// A CLAP host renders on the instance that played before: the export must not start with the gain
+/// learned from playback or from the export before it. Not every host resets, or goes back to real time.
+#[test]
+fn every_export_starts_as_a_fresh_instance_with_auto_gain() {
+    let export = |plugin: &mut OpenClipMultiband| {
+        plugin.set_offline(true);
+        plugin.reset();
+        quiet_pass(plugin)
+    };
+    let first = export(&mut auto_gain_12_db_too_loud());
+    let mut plugin = auto_gain_12_db_too_loud();
+    quiet_pass(&mut plugin);
+    assert!(export(&mut plugin) == first, "after playback");
+    assert!(export(&mut plugin) == first, "again, still offline");
+    plugin.set_offline(false);
+    plugin.reset();
+    quiet_pass(&mut plugin);
+    assert!(export(&mut plugin) == first, "after an export and playback");
+
+    let mut plugin = auto_gain_12_db_too_loud();
+    quiet_pass(&mut plugin);
+    plugin.set_offline(true);
+    // The delay still holds the tone from before, 12 dB up (0.08) as long as nothing is learned.
+    let peak = quiet_pass(&mut plugin)[..64].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.06, "without a reset: {peak}, the learned gain gives 0.02");
+}
+
+/// Hosts reset at every start of playback and every seek: what Auto Gain learned by then stays.
+#[test]
+fn playback_keeps_what_auto_gain_has_learned() {
+    let mut plugin = auto_gain_12_db_too_loud();
+    for _ in 0..5 {
+        quiet_pass(&mut plugin);
+    }
+    for start in 1..=3 {
+        plugin.reset();
+        let peak = quiet_pass(&mut plugin).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 0.04, "start {start}: {peak}, the input has 0.02 and without the learned gain it is 0.08");
+    }
+}
