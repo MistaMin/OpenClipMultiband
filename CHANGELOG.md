@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Builds against OpenPluginSDK 25de1de. Parameters and saved state are unchanged.
+- VST3: an offline render starts on the session's settings, and no unprocessed input gets into it.
+- CLAP: automating Zero Latency, Anti-Alias or Oversampling no longer lets unprocessed input into a render. In an offline
+  render the host learns of the new latency only after the render, so the sound after the change stays shifted by the
+  difference (under 3 ms for Zero Latency, under 1 ms for the other two) until its end.
+- VST3 on Linux: closing the editor while the parameter menu is open no longer crashes REAPER, and Escape no longer opens
+  a second menu.
+- Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
+
 ## 1.0.2 - 2026-11-29
 
 - On macOS the editor's hover highlight clears when the pointer leaves the window.
