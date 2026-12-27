@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Builds against OpenPluginSDK 25de1de. Parameters and saved state are unchanged.
+- With Auto Gain on, every export starts the same. A second CLAP export began with the gain learned in the first or in
+  playback. Playback keeps what Auto Gain has learned.
 - VST3: an offline render starts on the session's settings, and no unprocessed input gets into it.
 - CLAP: automating Zero Latency, Anti-Alias or Oversampling no longer lets unprocessed input into a render. In an offline
   render the host learns of the new latency only after the render, so the sound after the change stays shifted by the
