@@ -2387,7 +2387,8 @@ mod tests {
             let mut off = OpenClipMultiband::default();
             off.skip_off = true;
             let both = |on: &mut OpenClipMultiband, off: &mut OpenClipMultiband, k: usize, gain: f32| {
-                let l: Vec<f32> = (0..512).map(|i| gain * ((k * 512 + i) as f32 * 0.05).sin()).collect();
+                // Adding 0.0 turns -0.0 into 0.0: the skip takes only +0 for silence.
+                let l: Vec<f32> = (0..512).map(|i| gain * ((k * 512 + i) as f32 * 0.05).sin() + 0.0).collect();
                 let (mut al, mut ar, mut bl, mut br) = (l.clone(), l.clone(), l.clone(), l);
                 block(on, &mut al, &mut ar);
                 block(off, &mut bl, &mut br);

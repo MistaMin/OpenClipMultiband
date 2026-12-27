@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- About half the CPU for the same sound, bit for bit. In silence the plug-in computes only until its filters have come to
-  rest, 1.4 s after the sound at the default settings.
+- About half the CPU for the same sound, bit for bit. In silence the plug-in usually stops computing once its filters have
+  come to rest, 1.4 s after the sound at the default settings. After some sounds they never quite do, mostly with 5 or 6
+  bands and steep slopes; then silence costs as much as sound.
 - The editor and the history window draw several times faster, and nothing while nothing changes. Their pictures are the
   same.
 - A theme change repaints the whole history window at once; before, its margin kept the old colours until a resize.
