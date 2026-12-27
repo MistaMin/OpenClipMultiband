@@ -91,15 +91,16 @@ impl Editor for HistoryWindow {
         if self.own_scale.0 == scale {
             openplugin::dri::goodlookindri::hardware::set_device_scale(self.own_scale.1);
         }
-        let t = theme(load_theme());
+        let id = load_theme();
+        let t = theme(id);
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
         let mut layer = Scene::new();
         layer.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg, t.bg, true);
+        super::kit::plot(&mut layer, t, self.plot());
         let mut live = Scene::new();
-        super::kit::plot(&mut live, t, self.plot());
         paint_history(&mut live, t, self.plot(), &self.cols, &self.values, &self.scales);
         let damage = self.damage.pending();
-        let key = (u64::from(self.size.0) << 32) | u64::from(self.size.1);
+        let key = (u64::from(id as u8) << 56) | (u64::from(self.size.0) << 32) | u64::from(self.size.1);
         let built_at = openplugin::dri::goodlookindri::hardware::device_scale();
         let mut own = built_at;
         let frame = self.canvas.frame_damaged(
@@ -125,7 +126,7 @@ impl Editor for HistoryWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::super::theme::{load_theme, store_theme, theme, ThemeId};
+    use super::super::theme::{load_theme, store_theme, ThemeId};
     use super::*;
     use crate::ui::SCALE_LOCK;
     use openplugin::core::{EditorHost, EditorState};
@@ -141,22 +142,6 @@ mod tests {
         }
     }
 
-    /// Baseline render: the plate is painted live, over the cached background.
-    fn render_live_plate(w: &mut HistoryWindow, scale: f32) -> Vec<u32> {
-        let t = theme(load_theme());
-        let (width, height) = (w.size.0 as f32, w.size.1 as f32);
-        let mut layer = Scene::new();
-        layer.fill_rect(Rect::new(0.0, 0.0, width, height), t.bg, t.bg, true);
-        let mut live = Scene::new();
-        super::super::kit::plot(&mut live, t, w.plot());
-        paint_history(&mut live, t, w.plot(), &w.cols, &w.values, &w.scales);
-        let damage = w.damage.pending();
-        let key = (u64::from(w.size.0) << 32) | u64::from(w.size.1);
-        let frame = w.canvas.frame_damaged(scale, key, |dl| dl.append(layer), |dl| dl.append(live), damage);
-        w.damage.clear();
-        frame.pixels.to_vec()
-    }
-
     fn feed(shared: &Shared, cols: usize) {
         let mut col = [[0.0f32; 4]; crate::shared::HIST_LANES];
         for j in 0..cols {
@@ -168,29 +153,27 @@ mod tests {
         }
     }
 
-    /// A theme change must repaint the pop-out's plot as the baseline does: live.
+    /// With the theme in the layer key, a theme change repaints the whole pop-out, margin too.
     #[test]
-    fn theme_change_repaints_plot_like_baseline() {
+    fn theme_change_repaints_popout_like_a_fresh_one() {
         let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old = load_theme();
-        let _restore = RestoreTheme(old);
+        let _restore = RestoreTheme(load_theme());
         store_theme(ThemeId::Light);
         let shared = Arc::new(Shared::default());
         feed(&shared, 900);
         let mut w = HistoryWindow::new(shared.clone());
-        let mut reference = HistoryWindow::new(shared);
-        for win in [&mut w, &mut reference] {
-            win.tick(1.0 / 30.0);
-        }
+        w.tick(1.0 / 30.0);
         let _ = w.render(1.0);
-        let _ = render_live_plate(&mut reference, 1.0);
         store_theme(ThemeId::Dark);
         w.tick(1.0 / 30.0);
-        reference.tick(1.0 / 30.0);
         let got = w.render(1.0).pixels.to_vec();
-        let want = render_live_plate(&mut reference, 1.0);
+        let mut fresh = HistoryWindow::new(shared);
+        for _ in 0..2 {
+            fresh.tick(1.0 / 30.0);
+        }
+        let want = fresh.render(1.0).pixels.to_vec();
         let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        assert_eq!(diff, 0, "{diff} pixels differ from the live plate after a theme change");
+        assert_eq!(diff, 0, "{diff} pixels differ from a freshly made pop-out after a theme change");
     }
 
     #[test]
