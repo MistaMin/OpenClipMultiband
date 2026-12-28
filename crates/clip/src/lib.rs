@@ -422,6 +422,11 @@ impl Clipper {
         if zero { 0 } else { self.lat_at.get(aa).and_then(|r| r.get(os)).copied().unwrap_or(self.max_lat) }
     }
 
+    /// The latency the next block runs with: a pending quality applies at its start once the fade has reached silence.
+    pub fn latency_next(&self) -> usize {
+        if self.applied != self.effective() && self.dip <= 0.0 { self.latency_at(self.zero) } else { self.pad_to() }
+    }
+
     /// The largest latency any quality setting gives (known after `prepare`).
     pub fn max_latency(&self) -> usize {
         self.lat_at.iter().flatten().copied().max().unwrap_or(0)
