@@ -213,6 +213,10 @@ const DIP_MS: f32 = 5.0;
 const DELTA_GLIDE_MS: f32 = 50.0;
 /// The dry twin runs this far down, inside every engine's linear region.
 const TWIN_SCALE: f32 = 1e-3;
+/// Largest sample the chain carries after Input Gain. Audio stays far below it (Input Gain tops out at +24 dB,
+/// about 16 times full scale). sqrt(f32::MAX) = 1.8e19 is the largest value whose square fits in f32, and the
+/// gains after this point (Drive and Gain up to +48 dB, Output Gain up to +24 dB) multiply it by about 1e6.
+const LIMIT: f32 = 1e15;
 
 const EMPTY_COL: [f32; 4] = [f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY];
 
@@ -578,6 +582,11 @@ impl OpenClipMultiband {
                 left[i] *= self.in_gain;
                 right[i] *= self.in_gain;
             }
+        }
+        // Every path starts here: a non-finite sample would stay in the filters for good, and a finite one past
+        // LIMIT is held there so that no later gain or filter can overflow f32.
+        for v in left.iter_mut().chain(right.iter_mut()) {
+            *v = if v.is_finite() { v.clamp(-LIMIT, LIMIT) } else { 0.0 };
         }
         let peak_in = [peak(left), peak(right)];
 
@@ -2438,6 +2447,60 @@ mod tests {
         }
         println!("largest chain latency/look-ahead: {largest} samples ({where_}); tick {SILENT_TICK}");
         assert!(largest <= SILENT_TICK, "chain latency {largest} exceeds tick {SILENT_TICK}");
+    }
+
+    /// Every algorithm, one band and four, Output Ceiling off and on, default and hot settings (Input Gain +24 dB,
+    /// Drive +48 dB): a burst at the largest float, at infinity and at NaN, then a tone. Every output sample is
+    /// finite, and from `SETTLE` samples (1 s) after the burst the output equals a fresh instance's on the same
+    /// tone to 1e-6. Slowest is Ember or Volt at the largest float: the limited burst leaves a DC state that takes
+    /// about 1 s to decay (within 2e-7 by then, 0 by 1.3 s). Slow in debug builds, so it runs in release only.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "about 4 minutes in debug: run cargo test --release")]
+    fn bursts_leave_every_algorithm_finite_and_recovered() {
+        const PRE: usize = 4_800;
+        const BURST: usize = 64;
+        const SETTLE: usize = 48_000;
+        const CHECK: usize = 4_800;
+        let tone = |from: usize, n: usize| -> Vec<f32> {
+            (from..from + n).map(|i| 0.3 * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()).collect()
+        };
+        let render = |p: &mut OpenClipMultiband, x: &[f32]| -> Vec<f32> {
+            let mut out = Vec::with_capacity(x.len());
+            for c in x.chunks(256) {
+                let (mut l, mut r) = (c.to_vec(), c.to_vec());
+                block(p, &mut l, &mut r);
+                out.extend_from_slice(&l);
+            }
+            out
+        };
+        let setup = |algo: usize, bands: f32, ceiling: f32, hot: bool| {
+            let mut p = OpenClipMultiband::default();
+            p.set_param_index(P_ALGORITHM, algo as f32);
+            p.set_param("bandCount", bands);
+            p.set_param("outCeilingOn", ceiling);
+            if hot {
+                p.set_param("input", 24.0);
+                p.set_param("drive", 48.0);
+            }
+            p.prepare(48_000.0, 256, 2);
+            p
+        };
+        let after = tone(PRE + BURST, SETTLE + CHECK);
+        for (algo, (label, _)) in clip::ENGINES.iter().enumerate() {
+            for (bands, ceiling, hot) in [(0.0, 0.0, false), (0.0, 1.0, false), (3.0, 0.0, false), (3.0, 1.0, false), (0.0, 0.0, true), (0.0, 1.0, true), (3.0, 0.0, true), (3.0, 1.0, true)] {
+                let fresh = render(&mut setup(algo, bands, ceiling, hot), &after);
+                for burst in [f32::MAX, f32::INFINITY, f32::NAN] {
+                    let mut x = tone(0, PRE);
+                    x.extend(std::iter::repeat_n(burst, BURST));
+                    x.extend_from_slice(&after);
+                    let y = render(&mut setup(algo, bands, ceiling, hot), &x);
+                    let tag = format!("{label} bands {} ceiling {ceiling} hot {hot} burst {burst:e}", bands + 1.0);
+                    assert!(y.iter().all(|v| v.is_finite()), "{tag}: non-finite output");
+                    let diff = (0..CHECK).fold(0.0f32, |m, j| m.max((y[PRE + BURST + SETTLE + j] - fresh[SETTLE + j]).abs()));
+                    assert!(diff <= 1e-6, "{tag}: {diff:e} from the fresh output {SETTLE} samples after the burst");
+                }
+            }
+        }
     }
 
 
