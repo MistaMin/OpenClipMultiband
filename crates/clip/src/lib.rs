@@ -318,6 +318,9 @@ pub struct Clipper {
     smooth: f32,
     chunk_smooth: f32,
     scratch: [Vec<f32>; 2],
+    /// The driven input delayed by the latency, and its block: the reduction is taken against the input the output came from.
+    red_in: [Delay; 2],
+    red_buf: [Vec<f32>; 2],
     meters: Meters,
     view: [f32; 4],
 }
@@ -357,6 +360,8 @@ impl Clipper {
             smooth: 1.0,
             chunk_smooth: 1.0,
             scratch: Default::default(),
+            red_in: Default::default(),
+            red_buf: Default::default(),
             meters: Meters::default(),
             view: [0.0, 0.0, -200.0, -200.0],
         };
@@ -393,6 +398,9 @@ impl Clipper {
             for d in &mut self.pads[e] {
                 d.buf.fill(0.0);
             }
+        }
+        for d in &mut self.red_in {
+            d.clear();
         }
         self.max_lat = self.lat.iter().copied().max().unwrap_or(0).min(MAX_PAD);
         self.applied = q;
@@ -475,7 +483,7 @@ impl Clipper {
         let e = self.active;
         if !self.engines[e].rings_settled() { return false; }
         let pad = self.pad_to().saturating_sub(self.lat[e]);
-        pad == 0 || self.pads[e].iter().all(|d| d.uniform())
+        (pad == 0 || self.pads[e].iter().all(|d| d.uniform())) && self.red_in.iter().all(|d| d.uniform())
     }
 
     pub fn advance_zero(&mut self, frames: usize) {
@@ -500,6 +508,10 @@ impl Module for Clipper {
             }
         }
         self.scratch = [vec![0.0; max_block], vec![0.0; max_block]];
+        self.red_buf = [vec![0.0; max_block], vec![0.0; max_block]];
+        for d in &mut self.red_in {
+            d.alloc(MAX_PAD);
+        }
         self.fade_step = 1.0 / (FADE_MS * 1e-3 * sample_rate).max(1.0);
         self.dip_step = 1.0 / (DIP_MS * 1e-3 * sample_rate).max(1.0);
         self.smooth = 1.0 - (-1.0 / (SMOOTH_MS * 1e-3 * sample_rate)).exp();
@@ -521,6 +533,9 @@ impl Module for Clipper {
     fn reset(&mut self) {
         for e in 0..self.engines.len() {
             self.start_engine(e);
+        }
+        for d in &mut self.red_in {
+            d.clear();
         }
         if self.applied != self.effective() {
             self.apply_quality();
@@ -579,6 +594,15 @@ impl Module for Clipper {
             }
         }
 
+        // The reduction is taken against the input the output came from: the driven input, delayed by the latency.
+        let lat = self.latency();
+        self.red_buf[0][..n].copy_from_slice(left);
+        self.red_buf[1][..n].copy_from_slice(right);
+        for c in 0..2 {
+            self.red_in[c].run(&mut self.red_buf[c][..n], lat);
+        }
+        let red_in = [peak(&self.red_buf[0][..n]), peak(&self.red_buf[1][..n])];
+
         let want = self.wanted();
         if self.prev.is_none() && want != self.active {
             self.prev = Some(self.active);
@@ -627,7 +651,7 @@ impl Module for Clipper {
         // Output peak detection using block peak
         let pout = [peak(left), peak(right)];
         let db = |v: f32| if v > 1e-9 { 20.0 * v.log10() } else { -200.0 };
-        let red = |c: usize| if pin[c] > 1e-6 { (db(pin[c]) - db(pout[c])).max(0.0) } else { 0.0 };
+        let red = |c: usize| if red_in[c] > 1e-6 { (db(red_in[c]) - db(pout[c])).max(0.0) } else { 0.0 };
         let (rl, rr) = (red(0), red(1));
         self.meters = Meters { reduction_db: rl.max(rr), ..Meters::default() };
         self.view = [-rl, -rr, db(pin[0]), db(pin[1])];
@@ -872,4 +896,35 @@ mod tests {
         assert!(c.settled());
     }
 
+    /// Noise bursts at -30 dBFS never clip, so no block may read reduction. A burst that starts late in a
+    /// block used to read against the quiet input of the block the delayed output still held (up to 170 dB).
+    #[test]
+    fn quiet_bursts_at_their_onsets_read_no_reduction() {
+        let mut c = Clipper::default();
+        c.prepare(48_000.0, 512);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        let amp = 10f32.powf(-30.0 / 20.0);
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        let (mut on, mut next, mut sample) = (true, 2000usize, 0usize);
+        let mut worst = 0.0f32;
+        for _ in 0..375 {
+            for v in l.iter_mut().chain(r.iter_mut()) {
+                if sample >= next {
+                    on = !on;
+                    let len = 200 + (noise().abs() * 1800.0) as usize;
+                    let gap = 300 + (noise().abs() * 2700.0) as usize;
+                    next = sample + if on { len } else { gap };
+                }
+                *v = if on { amp * noise() } else { 0.0 };
+                sample += 1;
+            }
+            c.process(&mut l, &mut r);
+            worst = worst.max(c.meters().reduction_db);
+        }
+        assert!(c.latency() > 0 && worst < 1.0, "latency {} reduction {worst:.2} dB", c.latency());
+    }
 }
