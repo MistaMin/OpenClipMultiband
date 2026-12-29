@@ -19,6 +19,14 @@
 - VST3 on Linux: closing the editor while the parameter menu is open no longer crashes REAPER, and Escape no longer opens
   a second menu.
 - Windows and Linux: a control's hover highlight clears when the pointer leaves the editor.
+- A bypassed band stays in phase with Dry and Single from the first sample, also with Adaptive anti-aliasing, oversampling,
+  Ember or Zero Latency. In those settings a band bypassed in silence keeps computing. The plug-in needs about 6 MB more
+  memory at 48 kHz.
+- Gain reduction in the meters and the history is measured against the input the output came from. Before, the start of a
+  quiet sound that never clips could read up to 170 dB.
+- Shape, Character and Ceiling glide the same at every host buffer size.
+- The latency reported to the host changes when the sound does, after the 5 ms fade, and no longer when the setting does.
+- A burst too large for the sample format after Input Gain no longer silences Ember with one band until a reset.
 
 ## 1.0.2 - 2026-11-29
 
