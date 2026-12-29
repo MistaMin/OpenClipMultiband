@@ -2503,5 +2503,33 @@ mod tests {
         }
     }
 
+    /// A Shape change glides in steps on the stream's 32-sample chunk grid, so the host's block size must not
+    /// change the audio. A 16-sample block used to take a step of its own and glide twice as fast.
+    #[test]
+    fn shape_glide_is_the_same_at_every_block_size() {
+        let render = |size: usize| {
+            let mut p = OpenClipMultiband::default();
+            p.set_param_index(P_ALGORITHM, engine("Magnet"));
+            p.set_param("bandCount", 0.0);
+            p.set_param("b1.drive", 14.0);
+            p.prepare(48_000.0, 512, 2);
+            let src = tones(4096, 0.5);
+            let mut out = Vec::with_capacity(src.len());
+            for (k, c) in src.chunks(size).enumerate() {
+                if k * size == 512 {
+                    p.set_param("shape", 100.0);
+                }
+                let (mut l, mut r) = (c.to_vec(), c.to_vec());
+                block(&mut p, &mut l, &mut r);
+                out.extend_from_slice(&l);
+            }
+            out
+        };
+        let diff = |x: &[f32], y: &[f32]| x.iter().zip(y).fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
+        let (a, b, c) = (render(16), render(64), render(512));
+        assert!(diff(&a, &b) <= 1e-6, "16 vs 64 samples per block: {:e}", diff(&a, &b));
+        assert!(diff(&a, &c) <= 1e-6, "16 vs 512 samples per block: {:e}", diff(&a, &c));
+    }
+
 
 }
