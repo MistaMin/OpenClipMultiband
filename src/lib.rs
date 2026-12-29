@@ -280,6 +280,17 @@ impl BandState {
             dly: 0,
         }
     }
+
+    /// The bypass twin from rest at this quality; `lat` is Dry's latency.
+    fn restart_twin(&mut self, (aa, os): (f32, f32), zero: bool, lat: usize) {
+        self.twin.set_param(clip::index::AA, aa);
+        self.twin.set_param(clip::index::OS, os);
+        self.twin.reset();
+        self.twin_pad[0].clear();
+        self.twin_pad[1].clear();
+        self.pad = lat.saturating_sub(self.twin.latency_at(zero));
+        self.twin_key = (aa, os);
+    }
 }
 
 pub struct OpenClipMultiband {
@@ -517,6 +528,20 @@ impl OpenClipMultiband {
         aa == 1.0 || os != 0.0 || clip::engine_index("Ember") == Some(self.values[P_ALGORITHM] as usize)
     }
 
+    /// Every path starts from rest here, so a bypassed band is on its twin at once: there is nothing to fade from.
+    fn start_bypass(&mut self) {
+        let (needed, zero, lat) = (self.bypass_twin_needed(), self.zero, self.twin.latency_at(self.zero));
+        let quality = (self.values[P_AA], self.values[P_OVERSAMPLING]);
+        for b in &mut self.bands {
+            b.dly = lat;
+            b.twin_w = 0.0;
+            if b.bypass && needed {
+                b.restart_twin(quality, zero, lat);
+                b.twin_w = 1.0;
+            }
+        }
+    }
+
     fn topology_pending(&self) -> bool {
         self.zero != self.zero_want || self.bands_active != self.bands_want || self.slope_active != self.slope_want
     }
@@ -558,11 +583,8 @@ impl OpenClipMultiband {
         }
         for b in &mut self.bands {
             b.twin.set_zero_latency(zero);
-            b.twin.reset();
-            b.twin_w = 0.0;
-            b.twin_pad[0].clear();
-            b.twin_pad[1].clear();
         }
+        self.start_bypass();
         self.out_clip.set_zero_latency(zero);
         self.out_clip.reset();
         for b in &mut self.bands {
@@ -679,13 +701,7 @@ impl OpenClipMultiband {
             // The bypass twin starts from rest at the quality now asked for, and fades in and out like the bypass.
             let want = band.bypass && twin_needed;
             if want && band.twin_w == 0.0 {
-                band.twin.set_param(clip::index::AA, aa);
-                band.twin.set_param(clip::index::OS, os);
-                band.twin.reset();
-                band.twin_pad[0].clear();
-                band.twin_pad[1].clear();
-                band.pad = self.twin.latency_at(self.zero).saturating_sub(band.twin.latency_at(self.zero));
-                band.twin_key = (aa, os);
+                band.restart_twin((aa, os), self.zero, self.twin.latency_at(self.zero));
             }
             let twin_target = if want && band.twin_key == (aa, os) { 1.0 } else { 0.0 };
             let twin_run = band.twin_w > 0.0 || twin_target > 0.0;
@@ -1106,7 +1122,6 @@ impl Plugin for OpenClipMultiband {
             b.dry_band[1].alloc(dry_len);
             b.twin_pad[0].alloc(dry_len);
             b.twin_pad[1].alloc(dry_len);
-            b.twin_w = 0.0;
             b.gain = b.gain_target;
             b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
         }
@@ -1135,6 +1150,7 @@ impl Plugin for OpenClipMultiband {
         if self.topology_pending() {
             self.apply_topology();
         }
+        self.start_bypass();
         let any_solo = (0..self.bands_active).any(|b| self.bands[b].solo);
         for b in &mut self.bands {
             b.aud = if any_solo {
@@ -1171,10 +1187,10 @@ impl Plugin for OpenClipMultiband {
         for b in &mut self.bands {
             b.dry_band[0].clear();
             b.dry_band[1].clear();
-            b.twin_w = 0.0;
             b.gain = b.gain_target;
             b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
         }
+        self.start_bypass();
         for d in self.out_dry.iter_mut().chain(self.pre_delay.iter_mut()) {
             d.clear();
         }
@@ -1588,6 +1604,43 @@ mod tests {
                     let (dry, byp) = (render_left(&dry_p, &input), render_left(&byp_p, &input));
                     let peak = (12_000..input.len()).map(|i| (byp[i] - dry[i]).abs()).fold(0.0f32, f32::max);
                     assert!(peak < 1e-6, "aa {aa} os {os} {algo}: bypassed band is {peak:e} off Dry");
+                }
+            }
+        }
+    }
+
+    /// A session can load with a band bypassed, and hosts reset at every start: the first sample counts too.
+    #[test]
+    fn bypassed_band_matches_dry_from_the_first_sample() {
+        let input: Vec<f32> = (0..2_400).map(|n| 0.3 * (std::f32::consts::TAU * 1000.0 * n as f32 / 48_000.0).cos()).collect();
+        for (aa, os, algo) in [(0.0, 0.0, "Honey"), (1.0, 0.0, "Honey"), (1.0, 1.0, "Honey"), (0.0, 1.0, "Volt"), (0.0, 0.0, "Ember")] {
+            let make = |extra: (&str, f32)| {
+                let mut p = OpenClipMultiband::default();
+                for (id, v) in [("algorithm", engine(algo)), ("aa", aa), ("oversampling", os), ("outCeilingOn", 0.0), ("bandCount", 0.0), extra] {
+                    assert!(p.set_param(id, v), "{id}");
+                }
+                p.prepare(48_000.0, 64, 2);
+                p
+            };
+            let (mut dry, mut byp) = (make(("mix", 0.0)), make(("b1.bypass", 1.0)));
+            for start in ["fresh", "reset", "prepare", "Zero Latency on", "Zero Latency off"] {
+                for p in [&mut dry, &mut byp] {
+                    match start {
+                        "reset" => p.reset(),
+                        "prepare" => p.prepare(48_000.0, 64, 2),
+                        "Zero Latency on" => assert!(p.set_param("zeroLatency", 1.0)),
+                        "Zero Latency off" => assert!(p.set_param("zeroLatency", 0.0)),
+                        _ => {}
+                    }
+                }
+                for (k, x) in input.chunks(64).enumerate() {
+                    let [d, b] = [&mut dry, &mut byp].map(|p| {
+                        let (mut l, mut r) = (x.to_vec(), x.to_vec());
+                        block(p, &mut l, &mut r);
+                        l
+                    });
+                    let peak = d.iter().zip(&b).map(|(d, b)| (d - b).abs()).fold(0.0f32, f32::max);
+                    assert!(peak < 1e-6, "aa {aa} os {os} {algo}, {start}, block {k}: bypassed band is {peak:e} off Dry");
                 }
             }
         }
