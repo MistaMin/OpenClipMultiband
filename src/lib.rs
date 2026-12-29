@@ -537,9 +537,15 @@ impl OpenClipMultiband {
         }
     }
 
-    /// The latency after any pending dip: hosts must hear of a change in the block of the write.
+    /// The latency the next block runs with. A change is reported with the audio it changes: a pending Zero
+    /// Latency, band or quality change applies at the start of the block after its fade reaches silence.
     fn total_latency(&self) -> usize {
-        self.twin.latency_at(self.zero_want) + self.out_clip.latency_at(self.zero_want)
+        if self.topology_pending() && self.dip <= 0.0 {
+            // That block resets every clipper, which takes its pending quality and Zero Latency at once.
+            self.twin.latency_at(self.zero_want) + self.out_clip.latency_at(self.zero_want)
+        } else {
+            self.twin.latency_next() + self.out_clip.latency_next()
+        }
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -1463,6 +1469,82 @@ mod tests {
             block(&mut p, &mut vec![0.0; 256], &mut vec![0.0; 256]);
         }
         assert_eq!(p.latency(), normal);
+    }
+
+    /// Prepares with No ADAA and the output ceiling off (the issue's setup) and `init` set, switches once, and
+    /// feeds one impulse at the start of block `at`. Returns the latency read before that block and where the
+    /// impulse came out, or `None` if the switch's fade ate it.
+    fn impulse_after_switch(init: &[(&str, f32)], switch: (&str, f32), at: usize) -> (usize, Option<usize>) {
+        const B: usize = 64;
+        let mut p = OpenClipMultiband::default();
+        p.set_param("aa", 2.0);
+        p.set_param("outCeilingOn", 0.0);
+        for &(id, v) in init {
+            p.set_param(id, v);
+        }
+        p.prepare(48_000.0, B, 2);
+        for _ in 0..8 {
+            block(&mut p, &mut vec![0.0; B], &mut vec![0.0; B]);
+        }
+        p.set_param(switch.0, switch.1);
+        let mut out = Vec::new();
+        let mut reported = 0;
+        for b in 0..at + 12 {
+            if b == at {
+                reported = p.latency();
+            }
+            let mut l = vec![0.0f32; B];
+            if b == at {
+                l[0] = 0.5;
+            }
+            let mut r = l.clone();
+            block(&mut p, &mut l, &mut r);
+            out.extend(l);
+        }
+        let (mut peak_at, mut peak) = (0, 0.0f32);
+        for (i, v) in out[at * B..].iter().enumerate() {
+            if v.abs() > peak {
+                (peak_at, peak) = (i, v.abs());
+            }
+        }
+        (reported, (peak > 1e-6).then_some(peak_at))
+    }
+
+    /// The latency read before a block must name the delay that block's audio has, so a switch is reported
+    /// when its audio changes. The fade ends at 240 samples (5 ms at 48 kHz) and the switch lands on the next
+    /// 64-sample block, 256. An impulse that comes out a block or more before that must come out on the old
+    /// chain, one that enters after it on the new chain. The last block before the switch can leave a residue
+    /// (also on main), so there only the report is checked.
+    #[test]
+    fn reported_latency_changes_with_the_audio() {
+        type Setting = (&'static str, f32);
+        const B: usize = 64;
+        const SWITCH_AT: usize = 256;
+        let switches: [(&[Setting], Setting); 4] = [
+            (&[("oversampling", 0.0)], ("oversampling", 1.0)),
+            (&[("oversampling", 1.0)], ("oversampling", 0.0)),
+            (&[], ("zeroLatency", 1.0)),
+            (&[("zeroLatency", 1.0)], ("zeroLatency", 0.0)),
+        ];
+        for (init, switch) in switches {
+            // Settled on each side: the latency, and where an impulse peaks (a sample or two after it).
+            let (old_lat, old_peak) = impulse_after_switch(init, ("aa", 2.0), 0);
+            let both: Vec<(&str, f32)> = init.iter().copied().chain([switch]).collect();
+            let (new_lat, new_peak) = impulse_after_switch(&both, ("aa", 2.0), 0);
+            let (Some(old_peak), Some(new_peak)) = (old_peak, new_peak) else { panic!("{init:?}: no impulse in a settled chain") };
+            for at in 0..6 {
+                let (reported, found) = impulse_after_switch(init, switch, at);
+                let start = at * B;
+                let what = format!("{switch:?} after {init:?}, impulse in block {at}: reported {reported}, came out at {found:?}");
+                if start + old_peak + B <= SWITCH_AT {
+                    assert_eq!((reported, found), (old_lat, Some(old_peak)), "{what}");
+                } else if start >= SWITCH_AT {
+                    assert_eq!((reported, found), (new_lat, Some(new_peak)), "{what}");
+                } else {
+                    assert!(reported == old_lat || reported == new_lat, "{what}");
+                }
+            }
+        }
     }
 
     #[test]
