@@ -242,6 +242,17 @@ struct BandState {
     aud: f32,
     /// Clean crossover band delayed by the clipper latency for click-free Band Bypass.
     dry_band: [Delay; 2],
+    /// The band through the selected algorithm's linear path: the bypass path where the delay is not aligned with Dry.
+    twin: Clipper,
+    /// Weight of the twin in the bypass path (0 = delay, 1 = twin), ramped over FADE_MS.
+    twin_w: f32,
+    /// The AA and oversampling the twin last restarted with; it takes quality only on a restart, never mid-crossfade.
+    twin_key: (f32, f32),
+    /// Latency the bypass delay runs at: held while a crossfade still weights the delay, since moving it there would click.
+    dly: usize,
+    /// Aligns the twin with Dry: Dry pads to the slowest engine, the twin holds two, so it delays by the difference.
+    twin_pad: [Delay; 2],
+    pad: usize,
 }
 
 impl BandState {
@@ -256,6 +267,17 @@ impl BandState {
             bypass_fade: 0.0,
             aud: 1.0,
             dry_band: Default::default(),
+            // Honey and Ember only: every other engine's twin equals Honey's, and Ember's alone differs.
+            twin: {
+                let mut t = Clipper::with(&[clip::ENGINES[0], clip::ENGINES[clip::engine_index("Ember").unwrap()]]);
+                t.set_twin(true);
+                t
+            },
+            twin_pad: Default::default(),
+            pad: 0,
+            twin_w: 0.0,
+            twin_key: (0.0, 0.0),
+            dly: 0,
         }
     }
 }
@@ -290,6 +312,7 @@ pub struct OpenClipMultiband {
     ref_raw: [Vec<f32>; 2],
     single_buf: [Vec<f32>; 2],
     dry_buf: [Vec<f32>; 2],
+    twin_buf: [Vec<f32>; 2],
     pre: [Vec<f32>; 2],
     ag_raw: [Vec<f32>; 2],
     pre_delay: [Delay; 2],
@@ -431,6 +454,7 @@ impl Default for OpenClipMultiband {
             ref_raw: Default::default(),
             single_buf: Default::default(),
             dry_buf: Default::default(),
+            twin_buf: Default::default(),
             pre: Default::default(),
             ag_raw: Default::default(),
             pre_delay: Default::default(),
@@ -487,6 +511,12 @@ impl OpenClipMultiband {
         self.bands.iter_mut().map(|b| &mut b.clip).chain([&mut self.single, &mut self.twin])
     }
 
+    /// Whether a bypassed band must run its twin: its delay matches Dry only with Hann-B1 or no ADAA at 1x, not Ember.
+    fn bypass_twin_needed(&self) -> bool {
+        let (aa, os) = if self.zero { (1.0, 0.0) } else { (self.values[P_AA], self.values[P_OVERSAMPLING]) };
+        aa == 1.0 || os != 0.0 || clip::engine_index("Ember") == Some(self.values[P_ALGORITHM] as usize)
+    }
+
     fn topology_pending(&self) -> bool {
         self.zero != self.zero_want || self.bands_active != self.bands_want || self.slope_active != self.slope_want
     }
@@ -525,6 +555,13 @@ impl OpenClipMultiband {
         for c in self.clippers() {
             c.set_zero_latency(zero);
             c.reset();
+        }
+        for b in &mut self.bands {
+            b.twin.set_zero_latency(zero);
+            b.twin.reset();
+            b.twin_w = 0.0;
+            b.twin_pad[0].clear();
+            b.twin_pad[1].clear();
         }
         self.out_clip.set_zero_latency(zero);
         self.out_clip.reset();
@@ -625,6 +662,7 @@ impl OpenClipMultiband {
         let active = self.bands_active;
         let any_solo = (0..active).any(|b| self.bands[b].solo);
         let step = self.fade_step;
+        let (twin_needed, (aa, os)) = (self.bypass_twin_needed(), (self.values[P_AA], self.values[P_OVERSAMPLING]));
         let smooth = self.smooth;
         for b in 0..MAX_BANDS {
             if b >= active {
@@ -638,6 +676,33 @@ impl OpenClipMultiband {
             self.band_dry[0][..n].copy_from_slice(bl);
             self.band_dry[1][..n].copy_from_slice(br);
             let band = &mut self.bands[b];
+            // The bypass twin starts from rest at the quality now asked for, and fades in and out like the bypass.
+            let want = band.bypass && twin_needed;
+            if want && band.twin_w == 0.0 {
+                band.twin.set_param(clip::index::AA, aa);
+                band.twin.set_param(clip::index::OS, os);
+                band.twin.reset();
+                band.twin_pad[0].clear();
+                band.twin_pad[1].clear();
+                band.pad = self.twin.latency_at(self.zero).saturating_sub(band.twin.latency_at(self.zero));
+                band.twin_key = (aa, os);
+            }
+            let twin_target = if want && band.twin_key == (aa, os) { 1.0 } else { 0.0 };
+            let twin_run = band.twin_w > 0.0 || twin_target > 0.0;
+            if twin_run {
+                for c in 0..2 {
+                    for (t, x) in self.twin_buf[c][..n].iter_mut().zip(&self.band_dry[c][..n]) {
+                        *t = x * TWIN_SCALE;
+                    }
+                }
+                let [tl, tr] = &mut self.twin_buf;
+                band.twin.process(&mut tl[..n], &mut tr[..n]);
+                band.twin_pad[0].run(&mut tl[..n], band.pad);
+                band.twin_pad[1].run(&mut tr[..n], band.pad);
+                for v in self.twin_buf.iter_mut().flat_map(|c| c[..n].iter_mut()) {
+                    *v /= TWIN_SCALE;
+                }
+            }
             let aud_target = if any_solo {
                 if band.solo { 1.0 } else { 0.0 }
             } else if band.mute {
@@ -656,9 +721,24 @@ impl OpenClipMultiband {
             let mut band_peak = 0.0f32;
             let drive = db_to_gain(Self::band_settings(&self.values, b)[0]);
             let (hin, hout) = (&mut self.hist_in[1 + b][..n], &mut self.hist_out[1 + b][..n]);
+            // The bypass path: the input delayed to the latency in force, mixed into the twin while it runs.
+            // The delay keeps its latency while a crossfade weights it, and takes the pending one at zero weight: no click.
+            let dly = if !twin_run { lat } else if band.twin_w == 1.0 { self.twin.latency_at(self.zero) } else { band.dly };
+            band.dly = dly;
+            band.dry_band[0].run(&mut self.band_dry[0][..n], dly);
+            band.dry_band[1].run(&mut self.band_dry[1][..n], dly);
+            if twin_run {
+                for i in 0..n {
+                    if band.twin_w != twin_target {
+                        band.twin_w = if band.twin_w < twin_target { (band.twin_w + step).min(1.0) } else { (band.twin_w - step).max(0.0) };
+                    }
+                    for c in 0..2 {
+                        let d = self.band_dry[c][i];
+                        self.band_dry[c][i] = d + (self.twin_buf[c][i] - d) * band.twin_w;
+                    }
+                }
+            }
             if steady(band.gain, band.gain_target, smooth) && steady(band.aud, aud_target, smooth) && band.bypass_fade == byp_target {
-                band.dry_band[0].run(&mut self.band_dry[0][..n], lat);
-                band.dry_band[1].run(&mut self.band_dry[1][..n], lat);
                 let (dl, dr) = (&self.band_dry[0][..n], &self.band_dry[1][..n]);
                 let k = if skip { 1.0 } else { drive };
                 for (h, (l, r)) in hin.iter_mut().zip(dl.iter().zip(dr.iter())) {
@@ -688,8 +768,7 @@ impl OpenClipMultiband {
                 continue;
             }
             for i in 0..n {
-                let dry_l = band.dry_band[0].push(self.band_dry[0][i], lat);
-                let dry_r = band.dry_band[1].push(self.band_dry[1][i], lat);
+                let (dry_l, dry_r) = (self.band_dry[0][i], self.band_dry[1][i]);
                 hin[i] = 0.5 * (dry_l + dry_r) * if skip { 1.0 } else { drive };
                 hout[i] = if skip { hin[i] } else { 0.5 * (bl[i] + br[i]) };
                 band.gain += (band.gain_target - band.gain) * smooth;
@@ -856,6 +935,9 @@ impl OpenClipMultiband {
             steady(band.gain, band.gain_target, smooth) && steady(band.aud, aud_target, smooth)
                 && band.bypass_fade == if band.bypass { 1.0 } else { 0.0 }
         };
+        // A running twin keeps the state moving, so silence is not skipped while one is in use.
+        let twin_needed = self.bypass_twin_needed();
+        if (0..active).any(|b| self.bands[b].twin_w != 0.0 || (self.bands[b].bypass && twin_needed)) { return false; }
         if !(0..active).all(band_steady) { return false; }
         if (self.out_on && !self.out_clip.settled()) || !self.single.settled() || !self.twin.settled() { return false; }
         if !(0..active).all(|b| { let band = &self.bands[b]; (band.bypass && band.bypass_fade >= 1.0) || band.clip.settled() }) { return false; }
@@ -989,6 +1071,9 @@ impl OpenClipMultiband {
         for c in self.clippers() {
             c.set_custom(on.then_some(&pts));
         }
+        for b in &mut self.bands {
+            b.twin.set_custom(on.then_some(&pts));
+        }
     }
 }
 
@@ -1011,11 +1096,17 @@ impl Plugin for OpenClipMultiband {
         for c in self.clippers() {
             c.prepare(sr, block);
         }
+        for b in &mut self.bands {
+            b.twin.prepare(sr, block);
+        }
         self.out_clip.prepare(sr, block);
         let dry_len = self.twin.max_latency().max(self.out_clip.max_latency()) + 2;
         for b in &mut self.bands {
             b.dry_band[0].alloc(dry_len);
             b.dry_band[1].alloc(dry_len);
+            b.twin_pad[0].alloc(dry_len);
+            b.twin_pad[1].alloc(dry_len);
+            b.twin_w = 0.0;
             b.gain = b.gain_target;
             b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
         }
@@ -1030,6 +1121,7 @@ impl Plugin for OpenClipMultiband {
             *v = [buf(), buf()];
         }
         self.mono = buf();
+        self.twin_buf = [buf(), buf()];
         self.hist_in = std::array::from_fn(|_| buf());
         self.hist_out = std::array::from_fn(|_| buf());
         self.hist_len = (sr * shared::HIST_SECONDS_PER_COL).round().max(1.0) as usize;
@@ -1079,6 +1171,7 @@ impl Plugin for OpenClipMultiband {
         for b in &mut self.bands {
             b.dry_band[0].clear();
             b.dry_band[1].clear();
+            b.twin_w = 0.0;
             b.gain = b.gain_target;
             b.bypass_fade = if b.bypass { 1.0 } else { 0.0 };
         }
@@ -1141,6 +1234,18 @@ impl Plugin for OpenClipMultiband {
                 };
                 for c in self.clippers() {
                     c.set_param(local, value);
+                }
+                // The bypass twins take quality only when they restart, so a change never dips one still crossfading.
+                if !matches!(index, P_AA | P_OVERSAMPLING) {
+                    // The twin holds only Honey (0) and Ember (1), so the algorithm index maps onto those two.
+                    let twin_value = if local == clip::index::ALGORITHM {
+                        if value.round() as usize == clip::engine_index("Ember").unwrap_or(usize::MAX) { 1.0 } else { 0.0 }
+                    } else {
+                        value
+                    };
+                    for b in &mut self.bands {
+                        b.twin.set_param(local, twin_value);
+                    }
                 }
             }
             P_BLEND => self.blend_target = value / 100.0,
@@ -1451,6 +1556,118 @@ mod tests {
             p.set_param("b1.bypass", 1.0);
         });
         assert!(clipped < base_low * 0.5 && (bypassed / base_low - 1.0).abs() < 0.02, "clip={clipped} byp={bypassed} base={base_low}");
+    }
+
+    /// Left output of `input` in 64-sample blocks, with `params` set first.
+    fn render_left(params: &[(&str, f32)], input: &[f32]) -> Vec<f32> {
+        let mut p = OpenClipMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        for (id, v) in params {
+            assert!(p.set_param(id, *v), "{id}");
+        }
+        let mut out = Vec::with_capacity(input.len());
+        for chunk in input.chunks(64) {
+            let (mut l, mut r) = (chunk.to_vec(), chunk.to_vec());
+            block(&mut p, &mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        out
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: 72 renders of 24000 samples")]
+    fn bypassed_band_matches_dry_once_its_twin_settles() {
+        let input: Vec<f32> = (0..24_000).map(|n| 0.3 * (std::f32::consts::TAU * 1000.0 * n as f32 / 48_000.0).sin()).collect();
+        for aa in [0.0, 1.0, 2.0] {
+            for os in [0.0, 1.0] {
+                for algo in ["Honey", "Flint", "Ghost", "Ember", "Magnet", "Volt"] {
+                    let base = [("algorithm", engine(algo)), ("aa", aa), ("oversampling", os), ("outCeilingOn", 0.0), ("bandCount", 0.0)];
+                    let (mut dry_p, mut byp_p) = (base.to_vec(), base.to_vec());
+                    dry_p.push(("mix", 0.0));
+                    byp_p.push(("b1.bypass", 1.0));
+                    let (dry, byp) = (render_left(&dry_p, &input), render_left(&byp_p, &input));
+                    let peak = (12_000..input.len()).map(|i| (byp[i] - dry[i]).abs()).fold(0.0f32, f32::max);
+                    assert!(peak < 1e-6, "aa {aa} os {os} {algo}: bypassed band is {peak:e} off Dry");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: six settled renders of 24000 samples")]
+    fn bypassed_band_follows_each_algorithm_switched_to() {
+        fn run_blocks(p: &mut OpenClipMultiband, x: &[f32]) -> Vec<f32> {
+            let mut out = Vec::with_capacity(x.len());
+            for c in x.chunks(64) {
+                let (mut l, mut r) = (c.to_vec(), c.to_vec());
+                block(p, &mut l, &mut r);
+                out.extend_from_slice(&l);
+            }
+            out
+        }
+        let (mut dry, mut byp) = (OpenClipMultiband::default(), OpenClipMultiband::default());
+        for (p, extra) in [(&mut dry, ("mix", 0.0)), (&mut byp, ("b1.bypass", 1.0))] {
+            p.prepare(48_000.0, 64, 2);
+            for (id, v) in [("bandCount", 0.0), ("outCeilingOn", 0.0), ("aa", 1.0), extra] {
+                assert!(p.set_param(id, v), "{id}");
+            }
+        }
+        let input: Vec<f32> = (0..6 * 24_000).map(|n| 0.3 * (std::f32::consts::TAU * 1000.0 * n as f32 / 48_000.0).sin()).collect();
+        for (k, algo) in ["Honey", "Flint", "Ghost", "Ember", "Magnet", "Volt"].into_iter().enumerate() {
+            for p in [&mut dry, &mut byp] {
+                assert!(p.set_param("algorithm", engine(algo)), "{algo}");
+            }
+            let seg = &input[k * 24_000..(k + 1) * 24_000];
+            let (d, b) = (run_blocks(&mut dry, seg), run_blocks(&mut byp, seg));
+            let peak = (12_000..seg.len()).map(|i| (b[i] - d[i]).abs()).fold(0.0f32, f32::max);
+            assert!(peak < 1e-6, "switched to {algo} while bypassed: {peak:e} off Dry");
+        }
+    }
+
+    /// Largest sample step while `change` is set under a bypassed band: (steady step before it, largest step across it).
+    fn steps_across_switch(setup: &[(&str, f32)], change: (&str, f32)) -> (f32, f32) {
+        let mut p = OpenClipMultiband::default();
+        p.prepare(48_000.0, 64, 2);
+        for &(id, v) in [("bandCount", 0.0), ("outCeilingOn", 0.0), ("mix", 100.0), ("blend", 100.0), ("b1.bypass", 1.0)].iter().chain(setup) {
+            assert!(p.set_param(id, v), "{id}");
+        }
+        let (switch_at, blocks) = (200usize, 340usize);
+        let mut out = Vec::with_capacity(blocks * 64);
+        for b in 0..blocks {
+            if b == switch_at {
+                assert!(p.set_param(change.0, change.1), "{}", change.0);
+            }
+            let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            for i in 0..64 {
+                let t = (b * 64 + i) as f32 / 48_000.0;
+                l[i] = 0.3 * (std::f32::consts::TAU * 200.0 * t).sin() + 0.7 * (std::f32::consts::TAU * 1000.0 * t).sin();
+                r[i] = 0.9 * l[i];
+            }
+            block(&mut p, &mut l, &mut r);
+            out.extend_from_slice(&l);
+        }
+        let step = |a: usize, b: usize| out[a..b].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        let s = switch_at * 64;
+        (step(100 * 64, s), step(s - 1, s + 4096))
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: eight switches of 340 blocks")]
+    fn switching_a_bypassed_band_adds_no_step() {
+        let cases = vec![
+            (vec![("aa", 0.0)], ("aa", 1.0)),
+            (vec![("aa", 1.0)], ("aa", 0.0)),
+            (vec![("aa", 2.0)], ("aa", 1.0)),
+            (vec![("aa", 0.0), ("oversampling", 0.0)], ("oversampling", 1.0)),
+            (vec![("aa", 0.0), ("oversampling", 1.0)], ("oversampling", 0.0)),
+            (vec![("aa", 1.0), ("oversampling", 1.0)], ("oversampling", 2.0)),
+            (vec![("aa", 0.0), ("algorithm", engine("Honey"))], ("algorithm", engine("Ember"))),
+            (vec![("aa", 0.0), ("algorithm", engine("Ember"))], ("algorithm", engine("Honey"))),
+        ];
+        for (setup, change) in cases {
+            let (steady, across) = steps_across_switch(&setup, change);
+            assert!(across <= 1.05 * steady, "{change:?} after {setup:?}: step {across} is {:.3} x the steady {steady}", across / steady);
+        }
     }
 
     #[test]
